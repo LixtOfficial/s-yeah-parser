@@ -1,6 +1,6 @@
 {
   "regionId": "ivano-frankivska-oblast",
-  "lastUpdated": "2026-12-11T20:09:16.000Z",
+  "lastUpdated": "2026-12-11T20:13:21.000Z",
   "fact": {
     "data": {
       "1796940000": {
@@ -632,7 +632,7 @@
         }
       }
     },
-    "update": "11.12.2026 22:09",
+    "update": "11.12.2026 22:13",
     "today": 1796940000
   }
 }
