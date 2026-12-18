@@ -3,81 +3,137 @@ import { describe, it } from 'node:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DataValidationError } from '../src/errors.js';
+import { DataValidationError, HttpError } from '../src/errors.js';
 import { fetchRegion } from '../src/schedule.js';
 import { saveRegion } from '../src/store.js';
-import { card, emptyPage, page, SAMPLE_DAY } from './helpers.js';
+import { kyivMidnightTimestamp } from '../src/time.js';
+import { energyKsPage, factJsonDoc, kolybudePage } from './helpers.js';
 
-const region = { key: 'test-oblast', name: 'Test', path: 'test-oblast', queues: ['1.1', '1.2'] };
-const NOW = () => new Date('2026-10-09T15:55:00Z'); // 18:55 Kyiv
-const TODAY_TS = Date.UTC(2026, 9, 8, 21) / 1000;
-const TOMORROW_TS = Date.UTC(2026, 9, 9, 21) / 1000;
+const NOW = () => new Date('2026-12-18T15:00:00Z'); // 17:00 Kyiv
+const TODAY_TS = kyivMidnightTimestamp({ year: 2026, month: 12, day: 18 });
+const TOMORROW_TS = kyivMidnightTimestamp({ year: 2026, month: 12, day: 19 });
+const silentLogger = { warn() {}, info() {} };
 
-const full = (period) =>
-  page({ period, body: card('1.1', SAMPLE_DAY) + card('1.2', [['00:00 – 24:00', true]]) });
-
-const pages = (map) => async (url) => {
-  const html = map[url.split('/').slice(3).join('/')];
-  if (html === undefined) throw new Error(`unexpected url ${url}`);
-  return html;
+const hybridRegion = {
+  key: 'test-oblast',
+  name: 'Test',
+  path: 'test-oblast',
+  queues: ['1.1', '1.2'],
+  sources: [
+    {
+      type: 'fact-json',
+      label: 'outage-data-ua',
+      url: 'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/test.json',
+    },
+    { type: 'energy-ks', label: 'energy.ks.ua', url: 'https://energy.ks.ua/grafik/test/' },
+    { type: 'kolybude', label: 'kolybude.com', url: 'https://kolybude.com/test' },
+  ],
 };
 
 describe('fetchRegion', () => {
-  it('assembles today + tomorrow', async () => {
-    const fetchPage = pages({
-      'test-oblast': full('today'),
-      'test-oblast/grafik-na-zavtra': full('tomorrow'),
+  it('returns unavailable when region has no configured sources (e.g. Kherson)', async () => {
+    const res = await fetchRegion({ ...hybridRegion, sources: [] }, { now: NOW });
+    assert.deepEqual(res, { status: 'unavailable' });
+  });
+
+  it('uses primary fact-json source when healthy', async () => {
+    const out = await fetchRegion(hybridRegion, {
+      fetchJsonDoc: async () =>
+        factJsonDoc({
+          todayTs: TODAY_TS,
+          tomorrowTs: TOMORROW_TS,
+          overrides: { 1.1: { 1: 'no', 2: 'mfirst' } },
+        }),
+      fetchPage: async () => {
+        throw new Error('should not call HTML fallback');
+      },
+      now: NOW,
     });
-    const out = await fetchRegion(region, { fetchPage, now: NOW });
     assert.equal(out.status, 'ok');
+    assert.equal(out.source, 'outage-data-ua');
+    assert.equal(out.result.regionId, 'test-oblast');
     assert.equal(out.result.fact.today, TODAY_TS);
     assert.deepEqual(Object.keys(out.result.fact.data).map(Number), [TODAY_TS, TOMORROW_TS]);
-    assert.equal(out.result.fact.update, '09.10.2026 18:52');
     assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['1'], 'no');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['2'], 'first');
     assert.equal(out.result.fact.data[TODAY_TS]['GPV1.2']['1'], 'yes');
   });
 
-  it('omits tomorrow when not published', async () => {
-    const fetchPage = pages({
-      'test-oblast': full('today'),
-      'test-oblast/grafik-na-zavtra': emptyPage('tomorrow'),
+  it('falls back from failed primary JSON to energy.ks.ua', async () => {
+    const html = energyKsPage({
+      todayBody: `
+        <ul class="sched-list">
+          <li><b>Група 1.1</b>: без світла 00:00–01:30</li>
+          <li><b>Група 1.2</b>: відключень за графіком немає</li>
+        </ul>
+      `,
     });
-    const out = await fetchRegion(region, { fetchPage, now: NOW });
-    assert.deepEqual(Object.keys(out.result.fact.data).map(Number), [TODAY_TS]);
-  });
-
-  it('keeps today when tomorrow page is broken', async () => {
-    const fetchPage = pages({
-      'test-oblast': full('today'),
-      'test-oblast/grafik-na-zavtra': '<html>boom</html>',
+    const out = await fetchRegion(hybridRegion, {
+      fetchJsonDoc: async () => {
+        throw new HttpError('HTTP 503', 503);
+      },
+      fetchPage: async () => html,
+      now: NOW,
+      logger: silentLogger,
     });
-    const out = await fetchRegion(region, { fetchPage, now: NOW, logger: { warn() {}, info() {} } });
     assert.equal(out.status, 'ok');
-    assert.equal(Object.keys(out.result.fact.data).length, 1);
+    assert.equal(out.source, 'energy.ks.ua');
+    assert.equal(out.result.fact.update, '18.12.2026 16:40');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['1'], 'no');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['2'], 'first');
   });
 
-  it('reports not-published for today (never fabricates all-day-on)', async () => {
-    const fetchPage = pages({ 'test-oblast': emptyPage('today') });
-    assert.deepEqual(await fetchRegion(region, { fetchPage, now: NOW }), { status: 'not-published' });
+  it('falls back to kolybude.com when both primary JSON and energy.ks.ua fail (e.g. 429)', async () => {
+    const kbHtml = kolybudePage({
+      todayItems: `
+        <ul>
+          <li><a href="/test/cherha-1-1">Черга 1.1</a>: 00:00–01:00</li>
+          <li><a href="/test/cherha-1-2">Черга 1.2</a>: відключень не передбачено</li>
+        </ul>
+      `,
+    });
+    const out = await fetchRegion(hybridRegion, {
+      fetchJsonDoc: async () => {
+        throw new DataValidationError('stale');
+      },
+      fetchPage: async (url) => {
+        if (url.includes('energy.ks.ua')) throw new HttpError('HTTP 429', 429, { retryable: false });
+        return kbHtml;
+      },
+      now: NOW,
+      logger: silentLogger,
+    });
+    assert.equal(out.status, 'ok');
+    assert.equal(out.source, 'kolybude.com');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['1'], 'no');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['2'], 'yes');
   });
 
-  it('fails when a queue is missing', async () => {
-    const html = page({ body: card('1.1', SAMPLE_DAY) });
-    await assert.rejects(
-      fetchRegion(region, { fetchPage: pages({ 'test-oblast': html }), now: NOW }),
-      DataValidationError,
-    );
+  it('reports not-published when all HTML sources say not published', async () => {
+    const htmlOnlyRegion = {
+      ...hybridRegion,
+      sources: [hybridRegion.sources[1]],
+    };
+    const html = energyKsPage({ todayBody: '<p>Графік на сьогодні ще не опубліковано.</p>' });
+    const out = await fetchRegion(htmlOnlyRegion, {
+      fetchPage: async () => html,
+      now: NOW,
+    });
+    assert.deepEqual(out, { status: 'not-published' });
   });
 
   it('fails when the date rolls over mid-run', async () => {
-    const times = [new Date('2026-10-09T20:59:59Z'), new Date('2026-10-09T21:00:01Z')]; // 23:59:59 -> 00:00:01
+    const times = [new Date('2026-12-18T21:59:59Z'), new Date('2026-12-18T22:00:01Z')]; // 23:59:59 -> 00:00:01 Kyiv
     let call = 0;
     const now = () => times[Math.min(call++, times.length - 1)];
-    const fetchPage = pages({
-      'test-oblast': full('today'),
-      'test-oblast/grafik-na-zavtra': full('tomorrow'),
-    });
-    await assert.rejects(fetchRegion(region, { fetchPage, now }), /date changed/);
+    const singleSourceRegion = { ...hybridRegion, sources: [hybridRegion.sources[0]] };
+    await assert.rejects(
+      fetchRegion(singleSourceRegion, {
+        fetchJsonDoc: async () => factJsonDoc({ todayTs: TODAY_TS }),
+        now,
+      }),
+      /date changed/,
+    );
   });
 });
 

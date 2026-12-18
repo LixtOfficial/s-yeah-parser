@@ -1,173 +1,511 @@
 import * as cheerio from 'cheerio';
-import { LayoutChangedError } from './errors.js';
-import { parseClock } from './slots.js';
-import { parseSiteDateTime } from './time.js';
+import { DataValidationError, LayoutChangedError } from './errors.js';
+import { offRangesToIntervals, parseClock } from './slots.js';
+import {
+  addDays,
+  kyivMidnightTimestamp,
+  kyivMinutesOnDate,
+  parseDateOnly,
+  parseIsoDateTime,
+  parseSiteDateTime,
+  parseUkrainianDayTime,
+  sameDate,
+  toKyivDate,
+} from './time.js';
 
 /**
- * Selectors and texts tied to the site markup. Keep them ALL here so a layout
- * change is a one-file fix.
+ * Selectors and text patterns for HTML sources. Keep them here so a layout
+ * change is a single-file fix.
  */
 export const SELECTORS = Object.freeze({
-  card: 'article.bz-schedule-card',
-  cardTitle: '.bz-schedule-card__head strong',
-  cardLink: '.bz-schedule-card__head a[href*="cherha-"], a.bz-schedule-card__head[href*="cherha-"]',
-  slot: '.bz-schedule-slot',
-  slotTime: '.bz-schedule-slot__time',
-  slotBadge: '.bz-schedule-slot__badge',
-  slotOn: 'bz-schedule-slot--on',
-  slotOff: 'bz-schedule-slot--off',
-  empty: '.bz-schedule-empty',
-  heroUpdated: '.bz-schedule-hero__stamp--updated, .bz-schedule-hero__updated',
-  periodToday: '.bz-schedule-hero__period--today',
-  periodTomorrow: '.bz-schedule-hero__period--tomorrow',
+  energyKs: Object.freeze({
+    jsonLd: 'script[type="application/ld+json"]',
+    todayHeading: '#sogodni',
+    tomorrowHeading: '#zavtra',
+    list: 'ul.sched-list',
+  }),
+  kolybude: Object.freeze({
+    heading: 'h2',
+    subHeading: 'h3',
+    list: 'ul',
+    link: 'a[href*="cherha-"]',
+  }),
 });
 
-const NOT_PUBLISHED_RE = /ще не опублікован/i;
-const QUEUE_RE = /Черга\s+(\d+\.\d+)/;
-const QUEUE_HREF_RE = /\/cherha-(\d+)-(\d+)(?:[/?#]|$)/;
-const TIME_RE = /(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/;
-const OFF_LABEL_RE = /без\s+світла/i;
-const ON_LABEL_RE = /є\s+світло/i;
+const TIME_RANGE_RE = /(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/g;
+const NO_OUTAGES_RE =
+  /відключень(?:\s+за\s+графіком)?\s+немає|відключень\s+не\s+передбачено|без\s+відключень/i;
+const NOT_PUBLISHED_RE = /ще\s+не\s+опублікован|ще\s+не\s+опублікував|немає\s+даних/i;
+const KOLYBUDE_UPDATED_RE = /Оновлено\s+([^.<]+)/i;
+const KOLYBUDE_QUEUE_RE = /^Черга\s+(\d+(?:\.\d+)?)$/i;
+const EXTRA_OPERATOR_RE = /^(?:УЗ|ЦЕК)\b/i;
+
+/** @type {Readonly<Record<string, import('./slots.js').SlotValue>>} */
+const SLOT_VALUE_MAP = Object.freeze({
+  yes: 'yes',
+  no: 'no',
+  first: 'first',
+  second: 'second',
+  maybe: 'no',
+  mfirst: 'first',
+  msecond: 'second',
+});
+
+const HOURS = Array.from({ length: 24 }, (_, i) => String(i + 1));
 
 /**
  * @typedef {import('./slots.js').Interval} Interval
- * @typedef {'today' | 'tomorrow'} Period
+ * @typedef {import('./slots.js').SlotValue} SlotValue
+ * @typedef {import('./time.js').DateParts} DateParts
+ * @typedef {import('./config.js').Region} Region
+ * @typedef {Record<string, Record<string, SlotValue>>} DayData
  *
- * @typedef {object} ParsedPage
+ * @typedef {object} ParsedHtmlSchedule
  * @property {'published' | 'not-published'} status
- * @property {string | null} updatedAt   ISO UTC, from the page header
- * @property {Record<string, Interval[]>} queues
+ * @property {string | null} updatedAt
+ * @property {Record<string, Interval[]>} todayQueues
+ * @property {Record<string, Interval[]> | null} tomorrowQueues
  */
 
 /**
- * Determine the queue id (e.g. "1.1") of a card.
+ * Normalize a raw queue identifier into "N.M" form.
+ * Maps plain 1..12 numbers (Chernivtsi "Група 1".."Група 12") to "1.1".."6.2".
  *
- * The card link (".../cherha-1-1") is the source of truth because it is the same in
- * every region, while the visible title differs ("Черга 1.1" vs "Група 1" in
- * Chernivtsi). If the title does carry an id it must agree with the link.
+ * @param {string} raw
+ * @returns {string | null}
  */
-function readQueueId($card) {
-  const href = $card.find(SELECTORS.cardLink).first().attr('href') ?? '';
-  const hrefMatch = QUEUE_HREF_RE.exec(href);
-  const title = $card.find(SELECTORS.cardTitle).first().text().trim();
-  const titleMatch = QUEUE_RE.exec(title);
-
-  const fromHref = hrefMatch ? `${hrefMatch[1]}.${hrefMatch[2]}` : null;
-  const fromTitle = titleMatch ? titleMatch[1] : null;
-
-  if (fromHref && fromTitle && fromHref !== fromTitle) {
-    throw new LayoutChangedError(`Card link "${href}" and title "${title}" refer to different queues`);
+export function normalizeQueueId(raw) {
+  const trimmed = raw.trim();
+  if (/^\d+\.\d+$/.test(trimmed)) return trimmed;
+  if (/^\d+$/.test(trimmed)) {
+    const n = Number(trimmed);
+    if (n >= 1 && n <= 12) {
+      return `${Math.floor((n - 1) / 2) + 1}.${((n - 1) % 2) + 1}`;
+    }
   }
-  const id = fromHref ?? fromTitle;
-  if (!id)
-    throw new LayoutChangedError(`Card without recognisable queue id (title "${title}", link "${href}")`);
-  return id;
+  return null;
 }
 
 /**
- * Determine on/off state of a slot. Class and accessible label must agree,
- * otherwise the markup changed in a way we do not understand.
+ * Parse a text description of power-OFF intervals (or a "no outages" notice)
+ * into a full-day contiguous list of ON/OFF intervals.
+ *
+ * @param {string} text
+ * @param {string} context
+ * @returns {Interval[]}
  */
-function readSlotState($, slotEl, context) {
-  const $slot = $(slotEl);
-  const byClass = $slot.hasClass(SELECTORS.slotOn) ? true : $slot.hasClass(SELECTORS.slotOff) ? false : null;
+function parseOffDescription(text, context) {
+  const clean = text.replace(/^:\s*/, '').trim();
+  if (NO_OUTAGES_RE.test(clean)) return offRangesToIntervals([]);
 
-  const badge = $slot.find(SELECTORS.slotBadge).first();
-  const label = `${badge.attr('aria-label') ?? ''} ${badge.attr('title') ?? ''}`;
-  const byLabel = OFF_LABEL_RE.test(label) ? false : ON_LABEL_RE.test(label) ? true : null;
-
-  if (byClass === null && byLabel === null) {
-    throw new LayoutChangedError(`${context}: cannot determine slot state`);
+  const ranges = [];
+  for (const m of clean.matchAll(TIME_RANGE_RE)) {
+    ranges.push({ start: parseClock(m[1]), end: parseClock(m[2]) });
   }
-  if (byClass !== null && byLabel !== null && byClass !== byLabel) {
-    throw new LayoutChangedError(`${context}: slot class and label disagree`);
+  if (ranges.length === 0) {
+    throw new LayoutChangedError(`${context}: unparsable schedule text "${clean}"`);
   }
-  return byClass ?? byLabel;
+  return offRangesToIntervals(ranges);
 }
 
 /**
- * Read the update timestamp from the page header or card footer.
- * Supports both the new freshness stamp with semantic <time> and the legacy header text.
+ * Extract dateModified ISO string from energy.ks.ua JSON-LD script blocks.
+ * @param {import('cheerio').CheerioAPI} $
+ * @returns {string | null}
  */
-function readUpdateTime($) {
-  const heroStamp = $(SELECTORS.heroUpdated).first();
-  if (heroStamp.length > 0) {
-    const timeEl = heroStamp.find('time');
-    const dt = timeEl.attr('datetime');
-    if (dt) {
-      const d = new Date(dt);
-      if (!Number.isNaN(d.getTime())) return d.toISOString();
+function readEnergyKsUpdatedAt($) {
+  let found = null;
+  $(SELECTORS.energyKs.jsonLd).each((_, el) => {
+    if (found) return;
+    try {
+      const parsed = JSON.parse($(el).text());
+      const nodes = Array.isArray(parsed['@graph']) ? parsed['@graph'] : [parsed];
+      const page = nodes.find((n) => n && n['@type'] === 'WebPage' && n.dateModified);
+      if (page) found = parseIsoDateTime(page.dateModified);
+    } catch {
+      // Ignore unrelated malformed JSON-LD blocks
     }
-    const title = timeEl.attr('title');
-    if (title) {
-      const fromTitle = parseSiteDateTime(title);
-      if (fromTitle) return fromTitle;
-    }
-    return parseSiteDateTime(heroStamp.text());
-  }
-
-  const cardUpdated = $('.bz-schedule-card__updated').first().text();
-  if (cardUpdated) {
-    const fromCard = parseSiteDateTime(cardUpdated);
-    if (fromCard) return fromCard;
-  }
-
-  const bodyText = $('.bz-schedule-hero').text() || $('body').text();
-  return parseSiteDateTime(bodyText);
+  });
+  return found;
 }
 
 /**
- * Parse a bezsvitla.com.ua schedule page. Pure function: no I/O, no clock.
- *
- * Throws {@link LayoutChangedError} whenever the page is neither a recognisable
- * schedule nor a recognisable "not published yet" page — never returns a guess.
- *
- * @param {string} html
- * @param {Period} expectedPeriod  which page we think we downloaded
- * @returns {ParsedPage}
+ * Parse one day section (#sogodni or #zavtra) of an energy.ks.ua page.
+ * Reads only the primary operator's `ul.sched-list` before any `h2`/`h3`
+ * (ignoring `<details>` Ukrzaliznytsia lists and `<h3>Групи ЦЕК</h3>`).
  */
-export function parseSchedulePage(html, expectedPeriod) {
-  const $ = cheerio.load(html);
-
-  // Guard against being served the wrong page (redirect, cache, site change).
-  const periodSelector = expectedPeriod === 'today' ? SELECTORS.periodToday : SELECTORS.periodTomorrow;
-  const otherSelector = expectedPeriod === 'today' ? SELECTORS.periodTomorrow : SELECTORS.periodToday;
-  if ($(periodSelector).length === 0 || $(otherSelector).length > 0) {
-    throw new LayoutChangedError(`Page is not the "${expectedPeriod}" schedule page`);
-  }
-
-  const cards = $(SELECTORS.card).toArray();
-
-  if (cards.length === 0) {
-    if (NOT_PUBLISHED_RE.test($(SELECTORS.empty).text())) {
-      return { status: 'not-published', updatedAt: null, queues: {} };
-    }
-    throw new LayoutChangedError('No schedule cards and no "not published" notice found');
-  }
-
+function parseEnergyKsSection($, h2El, sectionName) {
   /** @type {Record<string, Interval[]>} */
   const queues = {};
-  for (const card of cards) {
-    const $card = $(card);
-    const queueId = readQueueId($card);
-    if (queues[queueId]) throw new LayoutChangedError(`Duplicate card for queue ${queueId}`);
+  const listItems = [];
+  const paragraphs = [];
 
-    const slotEls = $card.find(SELECTORS.slot).toArray();
-    if (slotEls.length === 0) throw new LayoutChangedError(`Queue ${queueId}: no time slots`);
-
-    queues[queueId] = slotEls.map((slotEl, index) => {
-      const context = `Queue ${queueId} slot #${index + 1}`;
-      const timeText = $(slotEl).find(SELECTORS.slotTime).first().text();
-      const m = TIME_RE.exec(timeText);
-      if (!m) throw new LayoutChangedError(`${context}: unparsable time "${timeText.trim()}"`);
-      return {
-        start: parseClock(m[1]),
-        end: parseClock(m[2]),
-        isOn: readSlotState($, slotEl, context),
-      };
-    });
+  let curr = h2El.next();
+  while (curr.length > 0 && !curr.is('h2, h3')) {
+    if (curr.is(SELECTORS.energyKs.list)) {
+      curr.find('> li').each((_, li) => listItems.push($(li)));
+    } else if (curr.is('p')) {
+      paragraphs.push(curr.text().trim());
+    }
+    curr = curr.next();
   }
 
-  const updatedAt = readUpdateTime($);
-  return { status: 'published', updatedAt, queues };
+  for (const $li of listItems) {
+    const labelText = $li.find('b').first().text().trim();
+    if (!labelText) {
+      throw new LayoutChangedError(`energy.ks.ua ${sectionName}: list item missing <b> queue label`);
+    }
+
+    const rawParts = labelText
+      .replace(/^Груп[аи]\s+/i, '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (rawParts.length > 0 && rawParts.every((p) => EXTRA_OPERATOR_RE.test(p))) {
+      continue;
+    }
+
+    const ids = rawParts.map(normalizeQueueId);
+    if (ids.length === 0 || ids.some((id) => !id)) {
+      throw new LayoutChangedError(`energy.ks.ua ${sectionName}: unrecognised queue label "${labelText}"`);
+    }
+
+    const fullText = $li.text().trim();
+    const desc = fullText.startsWith(labelText) ? fullText.slice(labelText.length) : fullText;
+    const intervals = parseOffDescription(desc, `energy.ks.ua ${sectionName} (${labelText})`);
+
+    for (const id of ids) {
+      if (queues[id]) {
+        throw new LayoutChangedError(`energy.ks.ua ${sectionName}: duplicate queue ${id}`);
+      }
+      queues[id] = intervals;
+    }
+  }
+
+  return { queues, count: Object.keys(queues).length, paragraphs };
+}
+
+/**
+ * Parse an energy.ks.ua region page (contains both today and tomorrow).
+ * Pure function: no I/O, no clock.
+ *
+ * @param {string} html
+ * @param {DateParts} todayDate  Expected Kyiv calendar date for today
+ * @returns {ParsedHtmlSchedule}
+ */
+export function parseEnergyKsPage(html, todayDate) {
+  const $ = cheerio.load(html);
+  const $today = $(SELECTORS.energyKs.todayHeading).first();
+  if ($today.length === 0) {
+    throw new LayoutChangedError('energy.ks.ua: missing #sogodni heading');
+  }
+
+  const todayHeadingDate = parseDateOnly($today.text());
+  if (!todayHeadingDate || !sameDate(todayHeadingDate, todayDate)) {
+    throw new LayoutChangedError(`energy.ks.ua: #sogodni date mismatch ("${$today.text().trim()}")`);
+  }
+
+  const todaySection = parseEnergyKsSection($, $today, 'today');
+  const updatedAt = readEnergyKsUpdatedAt($);
+
+  if (todaySection.count === 0) {
+    if (todaySection.paragraphs.some((p) => NOT_PUBLISHED_RE.test(p))) {
+      return { status: 'not-published', updatedAt, todayQueues: {}, tomorrowQueues: null };
+    }
+    throw new LayoutChangedError('energy.ks.ua: no schedule items and no "not published" notice in #sogodni');
+  }
+
+  let tomorrowQueues = null;
+  const $tomorrow = $(SELECTORS.energyKs.tomorrowHeading).first();
+  if ($tomorrow.length > 0) {
+    const tomorrowHeadingDate = parseDateOnly($tomorrow.text());
+    if (tomorrowHeadingDate && sameDate(tomorrowHeadingDate, addDays(todayDate, 1))) {
+      const tomorrowSection = parseEnergyKsSection($, $tomorrow, 'tomorrow');
+      if (tomorrowSection.count > 0) {
+        tomorrowQueues = tomorrowSection.queues;
+      }
+    }
+  }
+
+  return {
+    status: 'published',
+    updatedAt,
+    todayQueues: todaySection.queues,
+    tomorrowQueues,
+  };
+}
+
+/**
+ * Parse one day section (following an <h2>) on kolybude.com.
+ * Reads only the primary operator's `<ul>` (skips secondary operators like ЦЕК or Атомсервіс).
+ */
+function parseKolybudeSection($, $h2, sectionName) {
+  /** @type {Record<string, Interval[]>} */
+  const queues = {};
+  const paragraphs = [];
+  let subHeadingsSeen = 0;
+  let listParsed = false;
+
+  let curr = $h2.next();
+  while (curr.length > 0 && !curr.is(SELECTORS.kolybude.heading)) {
+    if (curr.is(SELECTORS.kolybude.subHeading)) {
+      subHeadingsSeen += 1;
+      if (subHeadingsSeen > 1 || listParsed) break;
+    } else if (curr.is(SELECTORS.kolybude.list) && !listParsed) {
+      curr.find('> li').each((_, li) => {
+        const $li = $(li);
+        const $link = $li.find(SELECTORS.kolybude.link).first();
+        if ($link.length === 0) return;
+
+        const label = $link.text().trim();
+        const m = KOLYBUDE_QUEUE_RE.exec(label);
+        if (!m) return; // Ignore non-standard sub-operators like "Черга 1.1 Пд"
+
+        const id = normalizeQueueId(m[1]);
+        if (!id) {
+          throw new LayoutChangedError(`kolybude.com ${sectionName}: unrecognised queue "${label}"`);
+        }
+        if (queues[id]) {
+          throw new LayoutChangedError(`kolybude.com ${sectionName}: duplicate queue ${id}`);
+        }
+
+        const fullText = $li.text().trim();
+        const desc = fullText.startsWith(label) ? fullText.slice(label.length) : fullText;
+        queues[id] = parseOffDescription(desc, `kolybude.com ${sectionName} (${label})`);
+      });
+      listParsed = true;
+    } else if (curr.is('p')) {
+      paragraphs.push(curr.text().trim());
+    }
+    curr = curr.next();
+  }
+
+  return { queues, count: Object.keys(queues).length, paragraphs };
+}
+
+/**
+ * Parse a kolybude.com region page (SSR HTML, today + optional tomorrow).
+ * Pure function: no I/O, no clock.
+ *
+ * @param {string} html
+ * @param {DateParts} todayDate  Expected Kyiv calendar date for today
+ * @returns {ParsedHtmlSchedule}
+ */
+export function parseKolybudePage(html, todayDate) {
+  const $ = cheerio.load(html);
+
+  const headings = $(SELECTORS.kolybude.heading).toArray();
+  const todayH2 = headings.find((el) => /графік.*на\s+сьогодні/i.test($(el).text()));
+  if (!todayH2) {
+    throw new LayoutChangedError('kolybude.com: missing today schedule heading');
+  }
+
+  const bodyText = $('body').text();
+  const updMatch = KOLYBUDE_UPDATED_RE.exec(bodyText);
+  const updatedAt = updMatch ? parseUkrainianDayTime(updMatch[1], todayDate) : null;
+
+  const todaySection = parseKolybudeSection($, $(todayH2), 'today');
+  if (todaySection.count === 0) {
+    if (todaySection.paragraphs.some((p) => NOT_PUBLISHED_RE.test(p))) {
+      return { status: 'not-published', updatedAt, todayQueues: {}, tomorrowQueues: null };
+    }
+    throw new LayoutChangedError('kolybude.com: no schedule items found for today');
+  }
+
+  let tomorrowQueues = null;
+  const tomorrowH2 = headings.find((el) => /графік.*на\s+завтра/i.test($(el).text()));
+  if (tomorrowH2) {
+    const tomorrowSection = parseKolybudeSection($, $(tomorrowH2), 'tomorrow');
+    if (tomorrowSection.count > 0) {
+      tomorrowQueues = tomorrowSection.queues;
+    }
+  }
+
+  return {
+    status: 'published',
+    updatedAt,
+    todayQueues: todaySection.queues,
+    tomorrowQueues,
+  };
+}
+
+/**
+ * Validate and normalize a single day's GPV map from a fact-json feed.
+ * @param {unknown} rawDay
+ * @param {Region} region
+ * @param {string} label
+ * @returns {DayData}
+ */
+function normalizeFactDay(rawDay, region, label) {
+  if (!rawDay || typeof rawDay !== 'object' || Array.isArray(rawDay)) {
+    throw new DataValidationError(`${region.key} (${label}): invalid day data object`);
+  }
+  const dayObj = /** @type {Record<string, unknown>} */ (rawDay);
+
+  const missing = region.queues.filter((id) => !Object.hasOwn(dayObj, `GPV${id}`));
+  if (missing.length > 0) {
+    throw new DataValidationError(
+      `${region.key} (${label}): missing queue(s) ${missing.join(', ')} (got ${Object.keys(dayObj).length}/${region.queues.length})`,
+    );
+  }
+
+  /** @type {DayData} */
+  const out = {};
+  for (const id of region.queues) {
+    const key = `GPV${id}`;
+    const rawHours = dayObj[key];
+    if (!rawHours || typeof rawHours !== 'object' || Array.isArray(rawHours)) {
+      throw new DataValidationError(`${region.key} (${label}) ${key}: invalid hours object`);
+    }
+    /** @type {Record<string, SlotValue>} */
+    const hours = {};
+    for (const h of HOURS) {
+      const val = /** @type {Record<string, unknown>} */ (rawHours)[h];
+      const mapped = typeof val === 'string' ? SLOT_VALUE_MAP[val] : undefined;
+      if (!mapped) {
+        throw new DataValidationError(
+          `${region.key} (${label}) ${key} hour ${h}: unexpected slot value "${String(val)}"`,
+        );
+      }
+      hours[h] = mapped;
+    }
+    out[key] = hours;
+  }
+  return out;
+}
+
+/**
+ * Parse a `fact.data` JSON feed (uapowerguardkit/outage-data-ua,
+ * yaroslav2901/OE_OUTAGE_DATA, vn-progr/gpv-voe-vinnytsia).
+ *
+ * Normalizes UTC-midnight day keys to Kyiv-midnight keys and maps `maybe`/`mfirst`/`msecond`
+ * strictly onto `yes`/`no`/`first`/`second`.
+ *
+ * @param {unknown} json
+ * @param {Region} region
+ * @param {DateParts} todayDate
+ * @param {Date} now
+ * @param {{ warn?: (msg: string) => void }} [logger]
+ * @returns {{ updatedAt: string, days: Record<string, DayData>, tomorrow: boolean }}
+ */
+export function parseFactJson(json, region, todayDate, now, logger) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new DataValidationError(`${region.key}: expected JSON object`);
+  }
+  const doc = /** @type {Record<string, any>} */ (json);
+  const rawData = doc.fact?.data;
+  if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) {
+    throw new DataValidationError(`${region.key}: missing fact.data`);
+  }
+
+  // Re-index days by Kyiv calendar date to handle feeds that emit UTC midnight timestamps.
+  /** @type {Map<number, unknown>} */
+  const byKyivMidnight = new Map();
+  for (const [tsKey, dayValue] of Object.entries(rawData)) {
+    const secs = Number(tsKey);
+    if (!Number.isFinite(secs) || secs <= 0) continue;
+    const date = toKyivDate(new Date(secs * 1000));
+    byKyivMidnight.set(kyivMidnightTimestamp(date), dayValue);
+  }
+
+  const todayTs = kyivMidnightTimestamp(todayDate);
+  if (!byKyivMidnight.has(todayTs)) {
+    throw new DataValidationError(`${region.key}: feed has no schedule for today`);
+  }
+
+  const todayData = normalizeFactDay(byKyivMidnight.get(todayTs), region, 'today');
+  /** @type {Record<string, DayData>} */
+  const days = { [todayTs]: todayData };
+
+  let tomorrow = false;
+  const tomorrowTs = kyivMidnightTimestamp(addDays(todayDate, 1));
+  if (byKyivMidnight.has(tomorrowTs)) {
+    try {
+      days[tomorrowTs] = normalizeFactDay(byKyivMidnight.get(tomorrowTs), region, 'tomorrow');
+      tomorrow = true;
+    } catch (err) {
+      logger?.warn?.(`${region.key}: tomorrow skipped from JSON feed: ${err.message}`);
+    }
+  }
+
+  // Prefer the source's fact.update unless it is missing or erroneously in the future.
+  const maxAllowedMs = now.getTime() + 60 * 60 * 1000;
+  const fromFactUpdate = parseSiteDateTime(doc.fact?.update ?? doc.fact?.updateFact ?? '');
+  const updatedAt =
+    fromFactUpdate && Date.parse(fromFactUpdate) <= maxAllowedMs
+      ? fromFactUpdate
+      : parseIsoDateTime(doc.lastUpdated);
+
+  if (!updatedAt) {
+    throw new DataValidationError(`${region.key}: JSON feed has no valid update timestamp`);
+  }
+
+  return { updatedAt, days, tomorrow };
+}
+
+/**
+ * Parse a `mrkaktuz/outages-data` JSON document (e.g. mykolaiv.json).
+ *
+ * @param {unknown} json
+ * @param {Region} region
+ * @param {DateParts} todayDate
+ * @returns {{ updatedAt: string, todayQueues: Record<string, Interval[]>, tomorrowQueues: Record<string, Interval[]> | null }}
+ */
+export function parseMrkaktuzJson(json, region, todayDate) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) {
+    throw new DataValidationError(`${region.key}: expected mrkaktuz JSON object`);
+  }
+  const doc = /** @type {Record<string, any>} */ (json);
+  if (doc.status?.ok !== true) {
+    throw new DataValidationError(`${region.key}: mrkaktuz status not ok (${doc.status?.code ?? 'unknown'})`);
+  }
+  if (!doc.schedules || typeof doc.schedules !== 'object') {
+    throw new DataValidationError(`${region.key}: mrkaktuz JSON missing schedules`);
+  }
+
+  const updatedAt = parseIsoDateTime(doc.updatedAt) ?? parseSiteDateTime(doc.status?.sourceUpdatedAt ?? '');
+  if (!updatedAt) {
+    throw new DataValidationError(`${region.key}: mrkaktuz JSON missing valid updatedAt`);
+  }
+
+  const tomorrowDate = addDays(todayDate, 1);
+
+  const extractForDate = (date) => {
+    /** @type {Record<string, Interval[]>} */
+    const queues = {};
+    let totalOffRanges = 0;
+
+    for (const id of region.queues) {
+      const entry = doc.schedules[id];
+      if (!entry || !Array.isArray(entry.intervals)) {
+        throw new DataValidationError(`${region.key}: mrkaktuz JSON missing schedule for queue ${id}`);
+      }
+      const offRanges = [];
+      for (const iv of entry.intervals) {
+        if (iv.kind !== 'off' && iv.kind !== 'possible') continue;
+        const start = kyivMinutesOnDate(iv.start, date);
+        const end = kyivMinutesOnDate(iv.end, date);
+        if (start !== null && end !== null && start < end) {
+          offRanges.push({ start, end });
+        }
+      }
+      totalOffRanges += offRanges.length;
+      queues[id] = offRangesToIntervals(offRanges);
+    }
+    return { queues, totalOffRanges };
+  };
+
+  const today = extractForDate(todayDate);
+  const updatedOnToday = sameDate(toKyivDate(new Date(updatedAt)), todayDate);
+  if (today.totalOffRanges === 0 && !updatedOnToday) {
+    throw new DataValidationError(`${region.key}: mrkaktuz data appears stale (${updatedAt})`);
+  }
+
+  const tomorrow = extractForDate(tomorrowDate);
+  return {
+    updatedAt,
+    todayQueues: today.queues,
+    tomorrowQueues: tomorrow.totalOffRanges > 0 ? tomorrow.queues : null,
+  };
 }

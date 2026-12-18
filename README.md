@@ -1,24 +1,32 @@
 # dtek-kyiv-parser
 
-Parser of power-outage schedules from [bezsvitla.com.ua](https://bezsvitla.com.ua) for Kyiv and 9 oblasts. Writes one JSON file per region to `output/`.
+Hybrid parser of power-outage schedules for Kyiv and oblasts of Ukraine. Writes one normalized JSON file per region to `output/`.
+
+## Data sources (with automatic fallback)
+
+- **DTEK & Poltava** (`kyiv`, `kyivska-oblast`, `dnipropetrovska-oblast`, `odeska-oblast`, `poltavska-oblast`): [`uapowerguardkit/outage-data-ua`](https://github.com/uapowerguardkit/outage-data-ua) JSON feed → fallback [`energy.ks.ua`](https://energy.ks.ua) → fallback [`kolybude.com`](https://kolybude.com).
+- **12 oblasts** (`cherkaska`, `chernihivska`, `kharkivska`, `khmelnytska`, `lvivska`, `ivano-frankivska`, `rivnenska`, `ternopilska`, `zakarpatska`, `zaporizka`, `zhytomyrska`, `vinnytska`): [`yaroslav2901/OE_OUTAGE_DATA`](https://github.com/yaroslav2901/OE_OUTAGE_DATA) / [`vn-progr/gpv-voe-vinnytsia`](https://github.com/vn-progr/gpv-voe-vinnytsia) JSON feeds → fallback `energy.ks.ua` → fallback `kolybude.com`.
+- **Mykolaivska oblast**: [`mrkaktuz/outages-data`](https://github.com/mrkaktuz/outages-data) JSON feed → fallback `energy.ks.ua` → fallback `kolybude.com`.
+- **Volynska, Sumska, Kirovohradska, Chernivetska oblasts**: `energy.ks.ua` → fallback `kolybude.com`.
+- **Khersonska oblast**: skipped gracefully without failing the run (no public GPV schedule source).
 
 ## Usage
 
 ```bash
 npm ci
-npm run parse                 # all regions
+npm run parse                          # all regions
 node src/index.js kyiv sumska-oblast   # selected regions
-npm run check                 # lint + format check + tests
+npm run check                          # lint + format check + tests
 ```
 
-Requires Node.js >= 20. Exit code is `1` if any region failed.
+Requires Node.js >= 20. Exit code is `1` if any active region fails across all configured sources.
 
 ## Output format
 
 ```jsonc
 {
   "regionId": "kyiv",
-  "lastUpdated": "2026-10-09T15:52:00.000Z", // site "Оновлено" time, ISO UTC
+  "lastUpdated": "2026-10-09T15:52:00.000Z", // source update time, ISO UTC
   "fact": {
     "today": 1791493200, // unix ts of 00:00 Kyiv time
     "update": "09.10.2026 18:52",
@@ -34,22 +42,20 @@ Hour slot `"1"` is 00:00–01:00 … `"24"` is 23:00–24:00. Values: `yes` (pow
 
 ## Safety guarantees
 
-- Nothing is guessed: a missing queue, a gap/overlap in intervals, a changed layout or the wrong page raises an error and **the previous output file is kept**. The only adjustment is rounding interval boundaries that are not on a 30-minute mark to the nearest half hour (logged as a warning), because the output format has 30-minute granularity.
-- If today's schedule is not published yet, the region is skipped (never filled with "power on").
+- Nothing is guessed: a missing queue, a gap/overlap in intervals, a changed layout, or stale date fails that source and triggers the next fallback; if all sources fail, **the previous output file is kept**.
+- If today's schedule is not published yet (or a region has no public GPV source), the region is skipped without failing the workflow.
 - Tomorrow's data is optional and never blocks today's.
-- HTTP: timeout, retries with backoff (network/429/5xx), 5 MB cap, same-origin only, polite delay between requests.
+- HTTP: timeout, retries with backoff (network/short-429/5xx), fail-fast on long `Retry-After` rate-limit bans so fallback runs immediately, 5 MB cap, origin allowlist, polite per-origin throttling.
 - Kyiv time handled with `Intl` (correct DST); output is written atomically and only when it changed.
 
 ## Layout
 
-| File              | Role                                                |
-| ----------------- | --------------------------------------------------- |
-| `src/config.js`   | Regions, expected queues, HTTP settings             |
-| `src/parser.js`   | Pure HTML → intervals (**all selectors live here**) |
-| `src/slots.js`    | Strict intervals → hourly slots                     |
-| `src/schedule.js` | Per-region orchestration and validation             |
-| `src/http.js`     | Hardened fetch                                      |
-| `src/time.js`     | Kyiv timezone helpers                               |
-| `src/store.js`    | Atomic JSON writer                                  |
-
-If the site changes its markup, the run fails loudly (`LayoutChangedError`); update `SELECTORS` in `src/parser.js`.
+| File              | Role                                                        |
+| ----------------- | ----------------------------------------------------------- |
+| `src/config.js`   | Regions, expected queues, ordered source chains, HTTP cfg   |
+| `src/parser.js`   | Pure HTML & JSON parsers (`energy.ks.ua`, `kolybude`, JSON) |
+| `src/slots.js`    | Strict intervals → hourly slots                             |
+| `src/schedule.js` | Per-region fallback orchestration and validation            |
+| `src/http.js`     | Hardened fetch (`fetchHtml`, `fetchJson`)                   |
+| `src/time.js`     | Kyiv timezone helpers                                       |
+| `src/store.js`    | Atomic JSON writer                                          |

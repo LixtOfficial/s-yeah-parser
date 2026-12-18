@@ -4,7 +4,11 @@ import {
   addDays,
   formatSiteDateTime,
   kyivMidnightTimestamp,
+  kyivMinutesOnDate,
+  parseDateOnly,
+  parseIsoDateTime,
   parseSiteDateTime,
+  parseUkrainianDayTime,
   toKyivDate,
 } from '../src/time.js';
 
@@ -38,5 +42,38 @@ describe('time', () => {
 
   it('formatSiteDateTime round-trips', () => {
     assert.equal(formatSiteDateTime('2026-10-09T15:52:00.000Z'), '09.10.2026 18:52');
+  });
+
+  it('parseDateOnly validates calendar dates', () => {
+    assert.deepEqual(parseDateOnly('Графік на сьогодні, 18.12.2026 (пт)'), {
+      year: 2026,
+      month: 12,
+      day: 18,
+    });
+    assert.equal(parseDateOnly('31.02.2026'), null);
+  });
+
+  it('parseIsoDateTime normalizes valid ISO timestamps', () => {
+    assert.equal(parseIsoDateTime('2026-12-18T16:40:00+02:00'), '2026-12-18T14:40:00.000Z');
+    assert.equal(parseIsoDateTime('invalid'), null);
+  });
+
+  it('parseUkrainianDayTime infers year including Dec/Jan rollover', () => {
+    assert.equal(
+      parseUkrainianDayTime('18 грудня о 16:40', { year: 2026, month: 12, day: 18 }),
+      '2026-12-18T14:40:00.000Z',
+    );
+    assert.equal(
+      parseUkrainianDayTime('31 грудня о 23:30', { year: 2027, month: 1, day: 1 }),
+      '2026-12-31T21:30:00.000Z',
+    );
+  });
+
+  it('kyivMinutesOnDate handles 00:00 through 24:00', () => {
+    const date = { year: 2026, month: 12, day: 18 };
+    assert.equal(kyivMinutesOnDate('2026-12-18T00:00:00+02:00', date), 0);
+    assert.equal(kyivMinutesOnDate('2026-12-18T15:30:00+02:00', date), 930);
+    assert.equal(kyivMinutesOnDate('2026-12-19T00:00:00+02:00', date), 1440);
+    assert.equal(kyivMinutesOnDate('2026-12-19T00:30:00+02:00', date), null);
   });
 });

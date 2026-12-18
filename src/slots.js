@@ -26,6 +26,46 @@ export function parseClock(text) {
 }
 
 /**
+ * Expand a list of power-OFF ranges (0..1440) into a contiguous full-day list
+ * of ON/OFF intervals. Adjacent or overlapping OFF ranges are merged.
+ *
+ * @param {{ start: number, end: number }[]} offRanges
+ * @returns {Interval[]}
+ */
+export function offRangesToIntervals(offRanges) {
+  if (offRanges.length === 0) return [{ start: 0, end: DAY, isOn: true }];
+
+  for (const { start, end } of offRanges) {
+    if (!(Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end <= DAY && start < end)) {
+      throw new DataValidationError(`Invalid off interval ${start}-${end}`);
+    }
+  }
+
+  const sorted = [...offRanges].sort((a, b) => a.start - b.start || a.end - b.end);
+  /** @type {{ start: number, end: number }[]} */
+  const merged = [];
+  for (const range of sorted) {
+    const prev = merged.at(-1);
+    if (prev && range.start <= prev.end) {
+      prev.end = Math.max(prev.end, range.end);
+    } else {
+      merged.push({ start: range.start, end: range.end });
+    }
+  }
+
+  /** @type {Interval[]} */
+  const intervals = [];
+  let cursor = 0;
+  for (const { start, end } of merged) {
+    if (start > cursor) intervals.push({ start: cursor, end: start, isOn: true });
+    intervals.push({ start, end, isOn: false });
+    cursor = end;
+  }
+  if (cursor < DAY) intervals.push({ start: cursor, end: DAY, isOn: true });
+  return intervals;
+}
+
+/**
  * Convert a strictly validated list of intervals into 24 hourly slots.
  *
  * Slot "1" = 00:00-01:00 ... "24" = 23:00-24:00.

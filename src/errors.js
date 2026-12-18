@@ -18,12 +18,18 @@ export class NetworkError extends AppError {
   }
 }
 
-/** Non-2xx response. Retryable only for 429 / 5xx. */
+/** Non-2xx response. Retryable only for 429 / 5xx unless overridden. */
 export class HttpError extends AppError {
-  /** @param {number} status */
-  constructor(message, status) {
-    super(message, { retryable: status === 429 || status >= 500 });
+  /**
+   * @param {string} message
+   * @param {number} status
+   * @param {{ retryable?: boolean, retryAfterMs?: number | null }} [options]
+   */
+  constructor(message, status, options = {}) {
+    const retryable = options.retryable ?? (status === 429 || status >= 500);
+    super(message, { ...options, retryable });
     this.status = status;
+    this.retryAfterMs = options.retryAfterMs ?? null;
   }
 }
 

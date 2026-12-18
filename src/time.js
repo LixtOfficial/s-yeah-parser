@@ -4,6 +4,21 @@ import { TIMEZONE } from './config.js';
  * @typedef {{ year: number, month: number, day: number }} DateParts  month is 1-12
  */
 
+const UKRAINIAN_MONTHS = Object.freeze({
+  січня: 1,
+  лютого: 2,
+  березня: 3,
+  квітня: 4,
+  травня: 5,
+  червня: 6,
+  липня: 7,
+  серпня: 8,
+  вересня: 9,
+  жовтня: 10,
+  листопада: 11,
+  грудня: 12,
+});
+
 const formatter = new Intl.DateTimeFormat('en-GB', {
   timeZone: TIMEZONE,
   hourCycle: 'h23',
@@ -37,6 +52,19 @@ function localToUtcMs({ year, month, day, hour = 0, minute = 0 }) {
   return local - offsetAt(guess);
 }
 
+/** Validate that converting a Kyiv wall-clock time round-trips cleanly. */
+function validatedLocalIso({ year, month, day, hour, minute }) {
+  const ms = localToUtcMs({ year, month, day, hour, minute });
+  const back = partsAt(ms);
+  const valid =
+    back.year === year &&
+    back.month === month &&
+    back.day === day &&
+    back.hour === hour &&
+    back.minute === minute;
+  return valid ? new Date(ms).toISOString() : null;
+}
+
 /** @param {Date} date @returns {DateParts} calendar date in Kyiv */
 export function toKyivDate(date) {
   const { year, month, day } = partsAt(date.getTime());
@@ -68,15 +96,75 @@ export function parseSiteDateTime(text) {
   const m = /(\d{2})\.(\d{2})\.(\d{4})\s+(\d{2}):(\d{2})/.exec(text ?? '');
   if (!m) return null;
   const [day, month, year, hour, minute] = m.slice(1).map(Number);
-  const ms = localToUtcMs({ year, month, day, hour, minute });
-  const back = partsAt(ms);
-  const valid =
-    back.year === year &&
-    back.month === month &&
-    back.day === day &&
-    back.hour === hour &&
-    back.minute === minute;
-  return valid ? new Date(ms).toISOString() : null;
+  return validatedLocalIso({ year, month, day, hour, minute });
+}
+
+/**
+ * Parse "DD.MM.YYYY" into validated DateParts.
+ * @param {string} text
+ * @returns {DateParts | null}
+ */
+export function parseDateOnly(text) {
+  const m = /(\d{2})\.(\d{2})\.(\d{4})/.exec(text ?? '');
+  if (!m) return null;
+  const [day, month, year] = m.slice(1).map(Number);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+/**
+ * Parse an ISO-8601 date-time string into a normalized UTC ISO string.
+ * @param {string | null | undefined} text
+ * @returns {string | null}
+ */
+export function parseIsoDateTime(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const d = new Date(text.trim());
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
+
+/**
+ * Parse Ukrainian "18 грудня о 17:03" (without year, Kyiv wall-clock) into an ISO UTC string.
+ * Infers the year from `referenceDate`, handling Dec/Jan year boundaries.
+ *
+ * @param {string} text
+ * @param {DateParts} referenceDate
+ * @returns {string | null}
+ */
+export function parseUkrainianDayTime(text, referenceDate) {
+  const m = /(\d{1,2})\s+([а-яіїєґ]+)\s+о\s+(\d{1,2}):(\d{2})/i.exec(text ?? '');
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = UKRAINIAN_MONTHS[m[2].toLowerCase()];
+  const hour = Number(m[3]);
+  const minute = Number(m[4]);
+  if (!month) return null;
+
+  let year = referenceDate.year;
+  if (month === 12 && referenceDate.month === 1) year -= 1;
+  else if (month === 1 && referenceDate.month === 12) year += 1;
+
+  return validatedLocalIso({ year, month, day, hour, minute });
+}
+
+/**
+ * Convert an ISO timestamp to Kyiv minutes from midnight (0..1440) on `date`.
+ * Returns null if the instant falls outside [00:00, 24:00] of `date`.
+ *
+ * @param {string} iso
+ * @param {DateParts} date
+ * @returns {number | null}
+ */
+export function kyivMinutesOnDate(iso, date) {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return null;
+  const p = partsAt(ms);
+  if (sameDate(p, date)) return p.hour * 60 + p.minute;
+  if (sameDate(p, addDays(date, 1)) && p.hour === 0 && p.minute === 0) return 1440;
+  return null;
 }
 
 /** Format an instant as the site's "DD.MM.YYYY HH:MM" in Kyiv wall-clock time. */

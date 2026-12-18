@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { DataValidationError } from '../src/errors.js';
-import { parseClock, toHourlySlots } from '../src/slots.js';
+import { offRangesToIntervals, parseClock, toHourlySlots } from '../src/slots.js';
 
 const iv = (start, end, isOn) => ({ start, end, isOn });
 
@@ -72,5 +72,19 @@ describe('toHourlySlots', () => {
     // 10:05-10:10 collapses (both boundaries round to 10:00)
     const slots = toHourlySlots([iv(0, 605, true), iv(605, 610, false), iv(610, 1440, true)]);
     assert.ok(Object.values(slots).every((v) => v === 'yes'));
+  });
+});
+
+describe('offRangesToIntervals', () => {
+  it('merges touching/overlapping off ranges and fills gaps with power on', () => {
+    assert.deepEqual(
+      offRangesToIntervals([
+        { start: 30, end: 90 },
+        { start: 0, end: 30 },
+        { start: 1080, end: 1440 },
+      ]),
+      [iv(0, 90, false), iv(90, 1080, true), iv(1080, 1440, false)],
+    );
+    assert.deepEqual(offRangesToIntervals([]), [iv(0, 1440, true)]);
   });
 });

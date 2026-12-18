@@ -1,38 +1,62 @@
-/** Build minimal HTML that mirrors the real bezsvitla.com.ua markup (2026-10). */
+/** Minimal HTML & JSON fixtures mirroring real upstream sources. */
 
-const slot = ([time, on]) => `
-  <div class="bz-schedule-slot bz-schedule-slot--${on ? 'on' : 'off'} bz-schedule-slot--past">
-    <span class="bz-schedule-slot__time">${time}</span>
-    <span class="bz-schedule-slot__badge" role="img" aria-label="${on ? 'Є світло' : 'Без світла'}" title="${on ? 'Є світло' : 'Без світла'}"><svg></svg></span>
-  </div>`;
-
-export const card = (queue, slots, title = `Черга ${queue}`) => `
-  <article class="bz-schedule-card">
-    <div class="bz-schedule-card__head">
-      <a href="/region/cherha-${queue.replace('.', '-')}" class="bz-schedule-card__head-link">
-        <span class="bz-schedule-card__heading"><span class="bz-schedule-card__label">Графік</span><strong>${title}</strong></span>
-      </a>
-    </div>
-    <div class="bz-schedule-card__body">${slots.map(slot).join('')}</div>
-    <footer><span class="bz-schedule-card__updated"><span>Оновлено 09.10.2026 01:39</span></span></footer>
-  </article>`;
-
-export const page = ({ period = 'today', updated = '09.10.2026 18:52', body = '' } = {}) => `<!DOCTYPE html>
-<html><body>
-  <h1 class="bz-schedule-hero__title">Графік <span class="bz-schedule-hero__period bz-schedule-hero__period--${period}">x</span></h1>
-  <p class="bz-schedule-hero__updated"><span>icon</span> Оновлено: <span class="text-nowrap">${updated}</span></p>
-  ${body}
+export const energyKsPage = ({
+  todayDate = '18.12.2026',
+  tomorrowDate = '19.12.2026',
+  dateModified = '2026-12-18T16:40:00+02:00',
+  todayBody = '',
+  tomorrowBody = '<p>Графік на завтра ще не опубліковано — зазвичай енергокомпанії публікують його ввечері напередодні.</p>',
+} = {}) => `<!DOCTYPE html>
+<html lang="uk"><head>
+<script type="application/ld+json">${JSON.stringify({
+  '@context': 'https://schema.org',
+  '@graph': [{ '@type': 'WebPage', dateModified }],
+})}</script>
+</head><body>
+  <section>
+    <h2 id="sogodni">Графік на сьогодні, ${todayDate} (пт)</h2>
+    ${todayBody}
+    <h2 id="zavtra">Графік на завтра, ${tomorrowDate} (сб)</h2>
+    ${tomorrowBody}
+  </section>
 </body></html>`;
 
-export const emptyPage = (period) =>
-  page({
-    period,
-    body: `<div class="bz-schedule-empty"><div class="bz-schedule-empty__copy"><strong>Графік відключень на ${period === 'today' ? 'сьогодні' : 'завтра'} ще не опублікований.</strong></div></div>`,
-  });
+export const kolybudePage = ({
+  updated = 'Оновлено 18 грудня о 16:40.',
+  todayItems = '',
+  tomorrowSection = '<p>Графік на завтра оператор ще не опублікував.</p>',
+  extraOperator = '',
+} = {}) => `<!DOCTYPE html>
+<html lang="uk"><body>
+  <p>${updated}</p>
+  <h2>Графік по чергах на сьогодні — Тестова область</h2>
+  ${todayItems}
+  ${extraOperator}
+  ${tomorrowSection}
+  <h2>Як читати графік</h2>
+</body></html>`;
 
-export const FULL_DAY_ON = [['00:00 – 24:00', true]];
-export const SAMPLE_DAY = [
-  ['00:00 – 01:30', false],
-  ['01:30 – 18:00', true],
-  ['18:00 – 24:00', false],
-];
+export const allYesHours = (overrides = {}) => {
+  const hours = {};
+  for (let i = 1; i <= 24; i++) hours[String(i)] = 'yes';
+  return { ...hours, ...overrides };
+};
+
+export const factJsonDoc = ({
+  todayTs,
+  tomorrowTs = null,
+  queues = ['1.1', '1.2'],
+  update = '18.12.2026 16:34',
+  lastUpdated = '2026-12-18T14:55:00.000Z',
+  overrides = {},
+} = {}) => {
+  const makeDay = () =>
+    Object.fromEntries(queues.map((id) => [`GPV${id}`, allYesHours(overrides[id] ?? {})]));
+  const data = { [todayTs]: makeDay() };
+  if (tomorrowTs) data[tomorrowTs] = makeDay();
+  return {
+    regionId: 'test',
+    lastUpdated,
+    fact: { data, update, today: todayTs },
+  };
+};

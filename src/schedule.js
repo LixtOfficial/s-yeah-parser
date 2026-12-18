@@ -1,7 +1,6 @@
-import { BASE_URL, TOMORROW_PATH } from './config.js';
 import { DataValidationError } from './errors.js';
-import { fetchHtml } from './http.js';
-import { parseSchedulePage } from './parser.js';
+import { fetchHtml, fetchJson } from './http.js';
+import { parseEnergyKsPage, parseFactJson, parseKolybudePage, parseMrkaktuzJson } from './parser.js';
 import { toHourlySlots } from './slots.js';
 import { addDays, formatSiteDateTime, kyivMidnightTimestamp, sameDate, toKyivDate } from './time.js';
 
@@ -11,6 +10,8 @@ const fmt = (minutes) => `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)
 
 /**
  * @typedef {import('./config.js').Region} Region
+ * @typedef {import('./config.js').RegionSource} RegionSource
+ * @typedef {import('./slots.js').Interval} Interval
  * @typedef {import('./slots.js').SlotValue} SlotValue
  * @typedef {Record<string, Record<string, SlotValue>>} DayData  GPV<queue> -> hour -> value
  *
@@ -25,9 +26,9 @@ const fmt = (minutes) => `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)
  * region's expected queues. Missing queues are an ERROR (never silently
  * assumed to have power); unexpected extra queues are reported as warnings.
  *
- * @param {ReturnType<typeof parseSchedulePage>['queues']} queues
+ * @param {Record<string, Interval[]>} queues
  * @param {Region} region
- * @param {{ warn: (msg: string) => void }} [logger]
+ * @param {{ warn?: (msg: string) => void }} [logger]
  * @returns {DayData}
  */
 export function buildDayData(queues, region, logger) {
@@ -39,7 +40,7 @@ export function buildDayData(queues, region, logger) {
   }
 
   const extra = Object.keys(queues).filter((id) => !region.queues.includes(id));
-  if (extra.length > 0) logger?.warn(`${region.key}: ignoring unexpected queue(s) ${extra.join(', ')}`);
+  if (extra.length > 0) logger?.warn?.(`${region.key}: ignoring unexpected queue(s) ${extra.join(', ')}`);
 
   /** @type {DayData} */
   const data = {};
@@ -47,7 +48,9 @@ export function buildDayData(queues, region, logger) {
     try {
       data[`GPV${id}`] = toHourlySlots(queues[id], {
         onRound: (from, to) =>
-          logger?.warn(`${region.key} queue ${id}: ${fmt(from)} rounded to ${fmt(to)} (30-min granularity)`),
+          logger?.warn?.(
+            `${region.key} queue ${id}: ${fmt(from)} rounded to ${fmt(to)} (30-min granularity)`,
+          ),
       });
     } catch (err) {
       throw new DataValidationError(`${region.key} queue ${id}: ${err.message}`, { cause: err });
@@ -57,59 +60,163 @@ export function buildDayData(queues, region, logger) {
 }
 
 /**
- * Download and assemble the schedule for one region.
+ * Build a validated RegionResult from parsed today (+ optional tomorrow) intervals.
+ */
+function assembleFromIntervals(region, startDate, updatedAt, todayQueues, tomorrowQueues, logger) {
+  if (!updatedAt) throw new DataValidationError(`${region.key}: page has no readable update time`);
+
+  const todayTs = kyivMidnightTimestamp(startDate);
+  /** @type {Record<string, DayData>} */
+  const days = { [todayTs]: buildDayData(todayQueues, region, logger) };
+
+  let tomorrow = false;
+  if (tomorrowQueues) {
+    try {
+      days[kyivMidnightTimestamp(addDays(startDate, 1))] = buildDayData(tomorrowQueues, region, logger);
+      tomorrow = true;
+    } catch (err) {
+      logger?.warn?.(`${region.key}: tomorrow's schedule skipped: ${err.message}`);
+    }
+  }
+
+  return {
+    tomorrow,
+    result: {
+      regionId: region.path,
+      lastUpdated: updatedAt,
+      fact: {
+        data: days,
+        update: formatSiteDateTime(updatedAt),
+        today: todayTs,
+      },
+    },
+  };
+}
+
+/**
+ * Fetch and parse a single configured source for a region.
+ * @param {Region} region
+ * @param {RegionSource} source
+ * @param {object} ctx
+ */
+async function fetchFromSource(region, source, { startDate, now, fetchPage, fetchJsonDoc, logger }) {
+  if (source.type === 'fact-json') {
+    const json = await fetchJsonDoc(source.url, { logger });
+    const parsed = parseFactJson(json, region, startDate, now(), logger);
+    return {
+      status: 'ok',
+      source: source.label,
+      tomorrow: parsed.tomorrow,
+      result: {
+        regionId: region.path,
+        lastUpdated: parsed.updatedAt,
+        fact: {
+          data: parsed.days,
+          update: formatSiteDateTime(parsed.updatedAt),
+          today: kyivMidnightTimestamp(startDate),
+        },
+      },
+    };
+  }
+
+  if (source.type === 'mrkaktuz') {
+    const json = await fetchJsonDoc(source.url, { logger });
+    const parsed = parseMrkaktuzJson(json, region, startDate);
+    const assembled = assembleFromIntervals(
+      region,
+      startDate,
+      parsed.updatedAt,
+      parsed.todayQueues,
+      parsed.tomorrowQueues,
+      logger,
+    );
+    return { status: 'ok', source: source.label, ...assembled };
+  }
+
+  const html = await fetchPage(source.url, { logger });
+  const parsed =
+    source.type === 'energy-ks' ? parseEnergyKsPage(html, startDate) : parseKolybudePage(html, startDate);
+
+  if (parsed.status === 'not-published') return { status: 'not-published', source: source.label };
+
+  const assembled = assembleFromIntervals(
+    region,
+    startDate,
+    parsed.updatedAt,
+    parsed.todayQueues,
+    parsed.tomorrowQueues,
+    logger,
+  );
+  return { status: 'ok', source: source.label, ...assembled };
+}
+
+/**
+ * Download and assemble the schedule for one region, trying configured sources
+ * in priority order and falling back on failure.
  *
  * @param {Region} region
  * @param {object} [deps]
  * @param {typeof fetchHtml} [deps.fetchPage]
+ * @param {typeof fetchJson} [deps.fetchJsonDoc]
+ * @param {(source: RegionSource) => Promise<void>} [deps.beforeSource]
  * @param {() => Date} [deps.now]
- * @param {{ info: Function, warn: Function }} [deps.logger]
- * @returns {Promise<{ status: 'ok', result: RegionResult, tomorrow: boolean } | { status: 'not-published' }>}
+ * @param {{ info?: Function, warn?: Function }} [deps.logger]
+ * @returns {Promise<
+ *   | { status: 'ok', source: string, result: RegionResult, tomorrow: boolean }
+ *   | { status: 'not-published' }
+ *   | { status: 'unavailable' }
+ * >}
  */
 export async function fetchRegion(region, deps = {}) {
-  const { fetchPage = fetchHtml, now = () => new Date(), logger } = deps;
+  const {
+    fetchPage = fetchHtml,
+    fetchJsonDoc = fetchJson,
+    beforeSource,
+    now = () => new Date(),
+    logger,
+  } = deps;
+
+  if (!region.sources || region.sources.length === 0) {
+    return { status: 'unavailable' };
+  }
 
   const startDate = toKyivDate(now());
-  const todayUrl = `${BASE_URL}/${region.path}`;
-  const tomorrowUrl = `${todayUrl}/${TOMORROW_PATH}`;
+  let sawNotPublished = false;
+  let lastError = null;
 
-  const todayPage = parseSchedulePage(await fetchPage(todayUrl, { logger }), 'today');
-  if (todayPage.status === 'not-published') return { status: 'not-published' };
-  if (!todayPage.updatedAt) throw new DataValidationError(`${region.key}: page has no readable update time`);
+  for (const [index, source] of region.sources.entries()) {
+    try {
+      await beforeSource?.(source);
+      const outcome = await fetchFromSource(region, source, {
+        startDate,
+        now,
+        fetchPage,
+        fetchJsonDoc,
+        logger,
+      });
 
-  const todayData = buildDayData(todayPage.queues, region, logger);
+      if (outcome.status === 'not-published') {
+        sawNotPublished = true;
+        if (index < region.sources.length - 1) {
+          logger?.warn?.(`${region.key} [${source.label}]: not published yet, trying fallback`);
+        }
+        continue;
+      }
 
-  /** @type {Record<string, DayData>} */
-  const days = { [kyivMidnightTimestamp(startDate)]: todayData };
+      // If midnight passed while we were fetching, "today" is no longer what we labelled it.
+      if (!sameDate(startDate, toKyivDate(now()))) {
+        throw new DataValidationError(`${region.key}: date changed while fetching, will retry on next run`);
+      }
 
-  // Tomorrow is optional: a failure here must not discard valid data for today.
-  let tomorrowIncluded = false;
-  try {
-    const tomorrowPage = parseSchedulePage(await fetchPage(tomorrowUrl, { logger }), 'tomorrow');
-    if (tomorrowPage.status === 'published') {
-      days[kyivMidnightTimestamp(addDays(startDate, 1))] = buildDayData(tomorrowPage.queues, region, logger);
-      tomorrowIncluded = true;
+      return outcome;
+    } catch (err) {
+      lastError = err;
+      if (index < region.sources.length - 1) {
+        logger?.warn?.(`${region.key} [${source.label}] failed (${err.message}) — trying fallback`);
+      }
     }
-  } catch (err) {
-    logger?.warn(`${region.key}: tomorrow's schedule skipped: ${err.message}`);
   }
 
-  // If midnight passed while we were fetching, "today" is no longer what we labelled it.
-  if (!sameDate(startDate, toKyivDate(now()))) {
-    throw new DataValidationError(`${region.key}: date changed while fetching, will retry on next run`);
-  }
-
-  return {
-    status: 'ok',
-    tomorrow: tomorrowIncluded,
-    result: {
-      regionId: region.path,
-      lastUpdated: todayPage.updatedAt,
-      fact: {
-        data: days,
-        update: formatSiteDateTime(todayPage.updatedAt),
-        today: kyivMidnightTimestamp(startDate),
-      },
-    },
-  };
+  if (sawNotPublished) return { status: 'not-published' };
+  throw lastError;
 }

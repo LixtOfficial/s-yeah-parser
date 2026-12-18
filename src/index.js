@@ -14,6 +14,25 @@ const logger = {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Rate-limit requests per origin to stay polite to HTML sites without slowing down CDN JSON fetches. */
+function createOriginThrottle() {
+  /** @type {Map<string, number>} */
+  const lastByOrigin = new Map();
+
+  /** @param {import('./config.js').RegionSource} source */
+  return async (source) => {
+    const origin = new URL(source.url).origin;
+    const gapMs =
+      source.type === 'energy-ks' || source.type === 'kolybude' ? HTTP.htmlRequestGapMs : HTTP.requestGapMs;
+    const prev = lastByOrigin.get(origin);
+    if (prev !== undefined) {
+      const wait = gapMs - (Date.now() - prev);
+      if (wait > 0) await sleep(wait);
+    }
+    lastByOrigin.set(origin, Date.now());
+  };
+}
+
 /** @param {string[]} args @returns {string[]} */
 function selectRegions(args) {
   if (args.length === 0) return Object.keys(REGIONS);
@@ -30,16 +49,21 @@ async function main() {
   const keys = selectRegions(process.argv.slice(2));
   logger.info(`Parsing ${keys.length} region(s)...\n`);
 
+  const beforeSource = createOriginThrottle();
   const failed = [];
   const skipped = [];
 
-  for (const [index, key] of keys.entries()) {
-    if (index > 0) await sleep(HTTP.requestGapMs);
+  for (const key of keys) {
     const region = REGIONS[key];
     logger.info(`▶ ${region.name} (${key})`);
 
     try {
-      const outcome = await fetchRegion(region, { logger });
+      const outcome = await fetchRegion(region, { beforeSource, logger });
+      if (outcome.status === 'unavailable') {
+        skipped.push(key);
+        logger.warn('no public GPV source available — skipped (previous file kept)');
+        continue;
+      }
       if (outcome.status === 'not-published') {
         // Keep the previous file instead of overwriting it with empty/guessed data.
         skipped.push(key);
@@ -48,7 +72,7 @@ async function main() {
       }
       const state = await saveRegion(OUTPUT_DIR, key, outcome.result);
       const days = Object.keys(outcome.result.fact.data).length;
-      logger.info(`  ✓ ${state} (${region.queues.length} queues, ${days} day(s))`);
+      logger.info(`  ✓ ${state} [${outcome.source}] (${region.queues.length} queues, ${days} day(s))`);
     } catch (err) {
       failed.push(key);
       logger.error(`${key}: ${err.name}: ${err.message}`);
