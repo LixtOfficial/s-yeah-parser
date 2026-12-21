@@ -2,12 +2,16 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   addDays,
+  clipIntervalToKyivDay,
   formatSiteDateTime,
   kyivMidnightTimestamp,
   kyivMinutesOnDate,
   parseDateOnly,
   parseIsoDateTime,
+  parseShortDateTime,
   parseSiteDateTime,
+  parseTimeOnDate,
+  parseUkrainianDateOnly,
   parseUkrainianDayTime,
   toKyivDate,
 } from '../src/time.js';
@@ -75,5 +79,33 @@ describe('time', () => {
     assert.equal(kyivMinutesOnDate('2026-12-18T15:30:00+02:00', date), 930);
     assert.equal(kyivMinutesOnDate('2026-12-19T00:00:00+02:00', date), 1440);
     assert.equal(kyivMinutesOnDate('2026-12-19T00:30:00+02:00', date), null);
+  });
+
+  it('parseUkrainianDateOnly, parseShortDateTime, parseTimeOnDate handle all kolybude formats', () => {
+    const ref = { year: 2026, month: 12, day: 21 };
+    assert.deepEqual(parseUkrainianDateOnly('Графік на сьогодні, 21 грудня 2026 — Київ'), ref);
+    assert.equal(parseShortDateTime('20.12 20:47', ref), '2026-12-20T18:47:00.000Z');
+    assert.equal(parseTimeOnDate('19:47', ref, new Date('2026-12-21T17:50:00Z')), '2026-12-21T17:47:00.000Z');
+    // Right after midnight (00:05 Kyiv), "23:55" belongs to yesterday
+    assert.equal(parseTimeOnDate('23:55', ref, new Date('2026-12-20T22:05:00Z')), '2026-12-20T21:55:00.000Z');
+  });
+
+  it('clipIntervalToKyivDay splits cross-midnight intervals cleanly', () => {
+    assert.deepEqual(
+      clipIntervalToKyivDay('2026-12-18T22:00:00+02:00', '2026-12-19T02:00:00+02:00', {
+        year: 2026,
+        month: 12,
+        day: 18,
+      }),
+      { start: 1320, end: 1440 },
+    );
+    assert.deepEqual(
+      clipIntervalToKyivDay('2026-12-18T22:00:00+02:00', '2026-12-19T02:00:00+02:00', {
+        year: 2026,
+        month: 12,
+        day: 19,
+      }),
+      { start: 0, end: 120 },
+    );
   });
 });

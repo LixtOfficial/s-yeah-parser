@@ -22,14 +22,23 @@ export const energyKsPage = ({
 </body></html>`;
 
 export const kolybudePage = ({
-  updated = 'Оновлено 18 грудня о 16:40.',
+  heading = 'Графік по чергах на сьогодні, 18 грудня 2026 — Тестова область',
+  dateModified = null,
+  updated = 'оновлено 16:40',
   todayItems = '',
   tomorrowSection = '<p>Графік на завтра оператор ще не опублікував.</p>',
   extraOperator = '',
 } = {}) => `<!DOCTYPE html>
-<html lang="uk"><body>
+<html lang="uk"><head>${
+  dateModified
+    ? `<script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@graph': [{ '@type': 'WebPage', dateModified }],
+      })}</script>`
+    : ''
+}</head><body>
   <p>${updated}</p>
-  <h2>Графік по чергах на сьогодні — Тестова область</h2>
+  <h2>${heading}</h2>
   ${todayItems}
   ${extraOperator}
   ${tomorrowSection}

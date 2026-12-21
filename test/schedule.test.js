@@ -3,8 +3,8 @@ import { describe, it } from 'node:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { DataValidationError, HttpError } from '../src/errors.js';
-import { fetchRegion } from '../src/schedule.js';
+import { DataValidationError, HttpError, NetworkError } from '../src/errors.js';
+import { createOriginCircuitBreaker, fetchRegion } from '../src/schedule.js';
 import { saveRegion } from '../src/store.js';
 import { kyivMidnightTimestamp } from '../src/time.js';
 import { energyKsPage, factJsonDoc, kolybudePage } from './helpers.js';
@@ -122,18 +122,58 @@ describe('fetchRegion', () => {
     assert.deepEqual(out, { status: 'not-published' });
   });
 
-  it('fails when the date rolls over mid-run', async () => {
-    const times = [new Date('2026-12-18T21:59:59Z'), new Date('2026-12-18T22:00:01Z')]; // 23:59:59 -> 00:00:01 Kyiv
+  it('retries once when the Kyiv date rolls over mid-fetch and succeeds on the new date', async () => {
+    const times = [
+      new Date('2026-12-18T21:59:59Z'), // 23:59:59 Dec 18 Kyiv (startDate)
+      new Date('2026-12-18T21:59:59Z'), // parseFactJson now()
+      new Date('2026-12-18T22:00:01Z'), // 00:00:01 Dec 19 Kyiv (triggers rollover retry)
+      new Date('2026-12-18T22:00:01Z'), // retry startDate = Dec 19
+      new Date('2026-12-18T22:00:01Z'),
+      new Date('2026-12-18T22:00:02Z'),
+    ];
     let call = 0;
     const now = () => times[Math.min(call++, times.length - 1)];
     const singleSourceRegion = { ...hybridRegion, sources: [hybridRegion.sources[0]] };
-    await assert.rejects(
-      fetchRegion(singleSourceRegion, {
-        fetchJsonDoc: async () => factJsonDoc({ todayTs: TODAY_TS }),
-        now,
-      }),
-      /date changed/,
-    );
+    const out = await fetchRegion(singleSourceRegion, {
+      fetchJsonDoc: async () => factJsonDoc({ todayTs: TODAY_TS, tomorrowTs: TOMORROW_TS }),
+      now,
+      logger: silentLogger,
+    });
+    assert.equal(out.status, 'ok');
+    assert.equal(out.result.fact.today, TOMORROW_TS);
+  });
+
+  it('skips tripped origins via circuitBreaker without re-hitting a dead host', async () => {
+    const breaker = createOriginCircuitBreaker(2);
+    const htmlRegion = { ...hybridRegion, sources: [hybridRegion.sources[1], hybridRegion.sources[2]] };
+    const kbHtml = kolybudePage({
+      todayItems: `
+        <ul>
+          <li><a href="/test/cherha-1-1">Черга 1.1</a>: 00:00–01:00</li>
+          <li><a href="/test/cherha-1-2">Черга 1.2</a>: відключень не передбачено</li>
+        </ul>
+      `,
+    });
+    let energyKsCalls = 0;
+    const fetchPage = async (url) => {
+      if (url.includes('energy.ks.ua')) {
+        energyKsCalls++;
+        throw new NetworkError('timeout');
+      }
+      return kbHtml;
+    };
+
+    for (let i = 0; i < 4; i++) {
+      const out = await fetchRegion(htmlRegion, {
+        fetchPage,
+        circuitBreaker: breaker,
+        now: NOW,
+        logger: silentLogger,
+      });
+      assert.equal(out.source, 'kolybude.com');
+    }
+    // Tripped after 2 consecutive failures -> regions 3 and 4 skipped energy.ks.ua immediately.
+    assert.equal(energyKsCalls, 2);
   });
 });
 

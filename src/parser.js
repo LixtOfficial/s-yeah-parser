@@ -3,11 +3,14 @@ import { DataValidationError, LayoutChangedError } from './errors.js';
 import { offRangesToIntervals, parseClock } from './slots.js';
 import {
   addDays,
+  clipIntervalToKyivDay,
   kyivMidnightTimestamp,
-  kyivMinutesOnDate,
   parseDateOnly,
   parseIsoDateTime,
+  parseShortDateTime,
   parseSiteDateTime,
+  parseTimeOnDate,
+  parseUkrainianDateOnly,
   parseUkrainianDayTime,
   sameDate,
   toKyivDate,
@@ -18,8 +21,8 @@ import {
  * change is a single-file fix.
  */
 export const SELECTORS = Object.freeze({
+  jsonLd: 'script[type="application/ld+json"]',
   energyKs: Object.freeze({
-    jsonLd: 'script[type="application/ld+json"]',
     todayHeading: '#sogodni',
     tomorrowHeading: '#zavtra',
     list: 'ul.sched-list',
@@ -35,8 +38,9 @@ export const SELECTORS = Object.freeze({
 const TIME_RANGE_RE = /(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/g;
 const NO_OUTAGES_RE =
   /відключень(?:\s+за\s+графіком)?\s+немає|відключень\s+не\s+передбачено|без\s+відключень/i;
-const NOT_PUBLISHED_RE = /ще\s+не\s+опублікован|ще\s+не\s+опублікував|немає\s+даних/i;
-const KOLYBUDE_UPDATED_RE = /Оновлено\s+([^.<]+)/i;
+const NOT_PUBLISHED_RE =
+  /ще\s+не\s+опублікован|ще\s+не\s+опублікував|немає\s+даних|аварійн[а-яіїєґ]*\s+відключен|екстрен[а-яіїєґ]*\s+відключен|графік[а-яіїєґ]*\s+(?:тимчасово\s+)?не\s+діють|графік[а-яіїєґ]*\s+скасован/i;
+const KOLYBUDE_UPDATED_RE = /Оновлено\s+([^<|—\n]{3,60})/i;
 const KOLYBUDE_QUEUE_RE = /^Черга\s+(\d+(?:\.\d+)?)$/i;
 const EXTRA_OPERATOR_RE = /^(?:УЗ|ЦЕК)\b/i;
 
@@ -109,13 +113,15 @@ function parseOffDescription(text, context) {
 }
 
 /**
- * Extract dateModified ISO string from energy.ks.ua JSON-LD script blocks.
+ * Extract WebPage.dateModified ISO string from JSON-LD script blocks.
+ * Works for both energy.ks.ua and kolybude.com.
+ *
  * @param {import('cheerio').CheerioAPI} $
  * @returns {string | null}
  */
-function readEnergyKsUpdatedAt($) {
+function readJsonLdDateModified($) {
   let found = null;
-  $(SELECTORS.energyKs.jsonLd).each((_, el) => {
+  $(SELECTORS.jsonLd).each((_, el) => {
     if (found) return;
     try {
       const parsed = JSON.parse($(el).text());
@@ -190,6 +196,10 @@ function parseEnergyKsSection($, h2El, sectionName) {
  * Parse an energy.ks.ua region page (contains both today and tomorrow).
  * Pure function: no I/O, no clock.
  *
+ * Handles midnight cache lag cleanly: if `#sogodni` still shows yesterday's date
+ * right after 00:00 Kyiv while `#zavtra` already matches `todayDate`, reads
+ * `#zavtra` as today's schedule (or reports `not-published` if not yet published).
+ *
  * @param {string} html
  * @param {DateParts} todayDate  Expected Kyiv calendar date for today
  * @returns {ParsedHtmlSchedule}
@@ -201,13 +211,40 @@ export function parseEnergyKsPage(html, todayDate) {
     throw new LayoutChangedError('energy.ks.ua: missing #sogodni heading');
   }
 
+  const updatedAt = readJsonLdDateModified($);
   const todayHeadingDate = parseDateOnly($today.text());
-  if (!todayHeadingDate || !sameDate(todayHeadingDate, todayDate)) {
+  if (!todayHeadingDate) {
+    throw new LayoutChangedError(`energy.ks.ua: unparsable #sogodni date ("${$today.text().trim()}")`);
+  }
+
+  const $tomorrow = $(SELECTORS.energyKs.tomorrowHeading).first();
+
+  // Midnight rollover grace: static page hasn't regenerated since 00:00 Kyiv yet,
+  // so #sogodni is yesterday and #zavtra is actually today.
+  if (sameDate(todayHeadingDate, addDays(todayDate, -1))) {
+    if ($tomorrow.length > 0) {
+      const tomorrowHeadingDate = parseDateOnly($tomorrow.text());
+      if (tomorrowHeadingDate && sameDate(tomorrowHeadingDate, todayDate)) {
+        const rolledToday = parseEnergyKsSection($, $tomorrow, 'today (rolled from #zavtra)');
+        if (rolledToday.count > 0) {
+          return {
+            status: 'published',
+            updatedAt,
+            todayQueues: rolledToday.queues,
+            tomorrowQueues: null,
+          };
+        }
+        return { status: 'not-published', updatedAt, todayQueues: {}, tomorrowQueues: null };
+      }
+    }
+    throw new LayoutChangedError(`energy.ks.ua: #sogodni date mismatch ("${$today.text().trim()}")`);
+  }
+
+  if (!sameDate(todayHeadingDate, todayDate)) {
     throw new LayoutChangedError(`energy.ks.ua: #sogodni date mismatch ("${$today.text().trim()}")`);
   }
 
   const todaySection = parseEnergyKsSection($, $today, 'today');
-  const updatedAt = readEnergyKsUpdatedAt($);
 
   if (todaySection.count === 0) {
     if (todaySection.paragraphs.some((p) => NOT_PUBLISHED_RE.test(p))) {
@@ -217,7 +254,6 @@ export function parseEnergyKsPage(html, todayDate) {
   }
 
   let tomorrowQueues = null;
-  const $tomorrow = $(SELECTORS.energyKs.tomorrowHeading).first();
   if ($tomorrow.length > 0) {
     const tomorrowHeadingDate = parseDateOnly($tomorrow.text());
     if (tomorrowHeadingDate && sameDate(tomorrowHeadingDate, addDays(todayDate, 1))) {
@@ -234,6 +270,30 @@ export function parseEnergyKsPage(html, todayDate) {
     todayQueues: todaySection.queues,
     tomorrowQueues,
   };
+}
+
+/**
+ * Parse update timestamp from kolybude.com page.
+ * Prefers JSON-LD `WebPage.dateModified`, with fallback to all visible text formats:
+ * - "Оновлено 09.10.2026 18:52"
+ * - "Оновлено 18 грудня о 17:03"
+ * - "оновлено 20.12 20:47"
+ * - "оновлено 19:47"
+ */
+function readKolybudeUpdatedAt($, todayDate, now) {
+  const fromJsonLd = readJsonLdDateModified($);
+  if (fromJsonLd) return fromJsonLd;
+
+  const bodyText = $('body').text();
+  const m = KOLYBUDE_UPDATED_RE.exec(bodyText);
+  if (!m) return null;
+  const snippet = m[1].trim();
+  return (
+    parseSiteDateTime(snippet) ??
+    parseUkrainianDayTime(snippet, todayDate) ??
+    parseShortDateTime(snippet, todayDate) ??
+    parseTimeOnDate(snippet, todayDate, now)
+  );
 }
 
 /**
@@ -290,9 +350,10 @@ function parseKolybudeSection($, $h2, sectionName) {
  *
  * @param {string} html
  * @param {DateParts} todayDate  Expected Kyiv calendar date for today
+ * @param {Date} [now]           Current instant for time-only fallback rollover
  * @returns {ParsedHtmlSchedule}
  */
-export function parseKolybudePage(html, todayDate) {
+export function parseKolybudePage(html, todayDate, now) {
   const $ = cheerio.load(html);
 
   const headings = $(SELECTORS.kolybude.heading).toArray();
@@ -301,9 +362,30 @@ export function parseKolybudePage(html, todayDate) {
     throw new LayoutChangedError('kolybude.com: missing today schedule heading');
   }
 
-  const bodyText = $('body').text();
-  const updMatch = KOLYBUDE_UPDATED_RE.exec(bodyText);
-  const updatedAt = updMatch ? parseUkrainianDayTime(updMatch[1], todayDate) : null;
+  const updatedAt = readKolybudeUpdatedAt($, todayDate, now);
+  const tomorrowH2 = headings.find((el) => /графік.*на\s+завтра/i.test($(el).text()));
+
+  // If the heading carries an explicit calendar date, guard against stale cached pages
+  // and handle midnight rollover (yesterday in todayH2, today in tomorrowH2).
+  const headingDate = parseUkrainianDateOnly($(todayH2).text());
+  if (headingDate && !sameDate(headingDate, todayDate)) {
+    if (sameDate(headingDate, addDays(todayDate, -1)) && tomorrowH2) {
+      const tomDate = parseUkrainianDateOnly($(tomorrowH2).text());
+      if (!tomDate || sameDate(tomDate, todayDate)) {
+        const rolledToday = parseKolybudeSection($, $(tomorrowH2), 'today (rolled from tomorrow)');
+        if (rolledToday.count > 0) {
+          return {
+            status: 'published',
+            updatedAt,
+            todayQueues: rolledToday.queues,
+            tomorrowQueues: null,
+          };
+        }
+        return { status: 'not-published', updatedAt, todayQueues: {}, tomorrowQueues: null };
+      }
+    }
+    throw new LayoutChangedError(`kolybude.com: today heading date mismatch ("${$(todayH2).text().trim()}")`);
+  }
 
   const todaySection = parseKolybudeSection($, $(todayH2), 'today');
   if (todaySection.count === 0) {
@@ -314,11 +396,13 @@ export function parseKolybudePage(html, todayDate) {
   }
 
   let tomorrowQueues = null;
-  const tomorrowH2 = headings.find((el) => /графік.*на\s+завтра/i.test($(el).text()));
   if (tomorrowH2) {
-    const tomorrowSection = parseKolybudeSection($, $(tomorrowH2), 'tomorrow');
-    if (tomorrowSection.count > 0) {
-      tomorrowQueues = tomorrowSection.queues;
+    const tomDate = parseUkrainianDateOnly($(tomorrowH2).text());
+    if (!tomDate || sameDate(tomDate, addDays(todayDate, 1))) {
+      const tomorrowSection = parseKolybudeSection($, $(tomorrowH2), 'tomorrow');
+      if (tomorrowSection.count > 0) {
+        tomorrowQueues = tomorrowSection.queues;
+      }
     }
   }
 
@@ -445,7 +529,8 @@ export function parseFactJson(json, region, todayDate, now, logger) {
 }
 
 /**
- * Parse a `mrkaktuz/outages-data` JSON document (e.g. mykolaiv.json).
+ * Parse a `mrkaktuz/outages-data` JSON document (e.g. mykolaiv.json, dtek-*.json).
+ * Clips intervals across Kyiv midnight boundaries so cross-midnight outages are preserved.
  *
  * @param {unknown} json
  * @param {Region} region
@@ -484,11 +569,8 @@ export function parseMrkaktuzJson(json, region, todayDate) {
       const offRanges = [];
       for (const iv of entry.intervals) {
         if (iv.kind !== 'off' && iv.kind !== 'possible') continue;
-        const start = kyivMinutesOnDate(iv.start, date);
-        const end = kyivMinutesOnDate(iv.end, date);
-        if (start !== null && end !== null && start < end) {
-          offRanges.push({ start, end });
-        }
+        const clipped = clipIntervalToKyivDay(iv.start, iv.end, date);
+        if (clipped) offRanges.push(clipped);
       }
       totalOffRanges += offRanges.length;
       queues[id] = offRangesToIntervals(offRanges);

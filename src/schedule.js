@@ -1,4 +1,5 @@
-import { DataValidationError } from './errors.js';
+import { HTTP } from './config.js';
+import { DataValidationError, HttpError, NetworkError } from './errors.js';
 import { fetchHtml, fetchJson } from './http.js';
 import { parseEnergyKsPage, parseFactJson, parseKolybudePage, parseMrkaktuzJson } from './parser.js';
 import { toHourlySlots } from './slots.js';
@@ -20,6 +21,53 @@ const fmt = (minutes) => `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)
  * @property {string} lastUpdated
  * @property {{ data: Record<string, DayData>, update: string, today: number }} fact
  */
+
+/**
+ * Per-run origin circuit breaker. Trips immediately on long HTTP 429 rate-limit
+ * bans or after `threshold` consecutive host-level failures (timeouts, network
+ * errors, 5xx) so subsequent regions fail over to healthy fallbacks in 0ms.
+ *
+ * @param {number} [threshold]
+ */
+export function createOriginCircuitBreaker(threshold = HTTP.circuitBreakerThreshold) {
+  /** @type {Map<string, number>} */
+  const failures = new Map();
+  /** @type {Map<string, string>} */
+  const openReason = new Map();
+
+  const originOf = (url) => new URL(url).origin;
+
+  return {
+    /** @param {string} url @returns {string | null} reason if tripped, else null */
+    getOpenReason(url) {
+      return openReason.get(originOf(url)) ?? null;
+    },
+    /** @param {string} url */
+    recordSuccess(url) {
+      failures.delete(originOf(url));
+    },
+    /** @param {string} url @param {Error} err */
+    recordFailure(url, err) {
+      const origin = originOf(url);
+      const isLongRateLimit = err instanceof HttpError && err.status === 429 && !err.retryable;
+      const isHostOutage =
+        err instanceof NetworkError ||
+        (err instanceof HttpError && (err.status >= 500 || err.status === 429));
+
+      if (isLongRateLimit) {
+        openReason.set(origin, `rate-limited (${err.message})`);
+        return;
+      }
+      if (!isHostOutage) return;
+
+      const count = (failures.get(origin) ?? 0) + 1;
+      failures.set(origin, count);
+      if (count >= threshold) {
+        openReason.set(origin, `${count} consecutive host failures (${err.message})`);
+      }
+    },
+  };
+}
 
 /**
  * Convert parsed queues to the output shape and verify them against the
@@ -135,7 +183,9 @@ async function fetchFromSource(region, source, { startDate, now, fetchPage, fetc
 
   const html = await fetchPage(source.url, { logger });
   const parsed =
-    source.type === 'energy-ks' ? parseEnergyKsPage(html, startDate) : parseKolybudePage(html, startDate);
+    source.type === 'energy-ks'
+      ? parseEnergyKsPage(html, startDate)
+      : parseKolybudePage(html, startDate, now());
 
   if (parsed.status === 'not-published') return { status: 'not-published', source: source.label };
 
@@ -159,6 +209,7 @@ async function fetchFromSource(region, source, { startDate, now, fetchPage, fetc
  * @param {typeof fetchHtml} [deps.fetchPage]
  * @param {typeof fetchJson} [deps.fetchJsonDoc]
  * @param {(source: RegionSource) => Promise<void>} [deps.beforeSource]
+ * @param {ReturnType<typeof createOriginCircuitBreaker>} [deps.circuitBreaker]
  * @param {() => Date} [deps.now]
  * @param {{ info?: Function, warn?: Function }} [deps.logger]
  * @returns {Promise<
@@ -172,6 +223,7 @@ export async function fetchRegion(region, deps = {}) {
     fetchPage = fetchHtml,
     fetchJsonDoc = fetchJson,
     beforeSource,
+    circuitBreaker,
     now = () => new Date(),
     logger,
   } = deps;
@@ -180,43 +232,65 @@ export async function fetchRegion(region, deps = {}) {
     return { status: 'unavailable' };
   }
 
-  const startDate = toKyivDate(now());
-  let sawNotPublished = false;
-  let lastError = null;
+  // Retry once if midnight Kyiv passed mid-fetch so boundary runs don't flake.
+  for (let dateAttempt = 0; dateAttempt < 2; dateAttempt++) {
+    const startDate = toKyivDate(now());
+    let sawNotPublished = false;
+    let lastError = null;
+    let rolledOver = false;
 
-  for (const [index, source] of region.sources.entries()) {
-    try {
-      await beforeSource?.(source);
-      const outcome = await fetchFromSource(region, source, {
-        startDate,
-        now,
-        fetchPage,
-        fetchJsonDoc,
-        logger,
-      });
-
-      if (outcome.status === 'not-published') {
-        sawNotPublished = true;
+    for (const [index, source] of region.sources.entries()) {
+      const openReason = circuitBreaker?.getOpenReason(source.url);
+      if (openReason) {
+        lastError = new NetworkError(`Skipped ${source.label}: circuit open (${openReason})`);
         if (index < region.sources.length - 1) {
-          logger?.warn?.(`${region.key} [${source.label}]: not published yet, trying fallback`);
+          logger?.warn?.(`${region.key} [${source.label}] skipped (circuit open) — trying fallback`);
         }
         continue;
       }
 
-      // If midnight passed while we were fetching, "today" is no longer what we labelled it.
-      if (!sameDate(startDate, toKyivDate(now()))) {
-        throw new DataValidationError(`${region.key}: date changed while fetching, will retry on next run`);
-      }
+      try {
+        await beforeSource?.(source);
+        const outcome = await fetchFromSource(region, source, {
+          startDate,
+          now,
+          fetchPage,
+          fetchJsonDoc,
+          logger,
+        });
+        circuitBreaker?.recordSuccess(source.url);
 
-      return outcome;
-    } catch (err) {
-      lastError = err;
-      if (index < region.sources.length - 1) {
-        logger?.warn?.(`${region.key} [${source.label}] failed (${err.message}) — trying fallback`);
+        if (outcome.status === 'not-published') {
+          sawNotPublished = true;
+          if (index < region.sources.length - 1) {
+            logger?.warn?.(`${region.key} [${source.label}]: not published yet, trying fallback`);
+          }
+          continue;
+        }
+
+        if (!sameDate(startDate, toKyivDate(now()))) {
+          if (dateAttempt === 0) {
+            logger?.warn?.(`${region.key}: Kyiv date rolled over mid-fetch, retrying with new date`);
+            rolledOver = true;
+            break;
+          }
+          throw new DataValidationError(`${region.key}: date changed while fetching, will retry on next run`);
+        }
+
+        return outcome;
+      } catch (err) {
+        circuitBreaker?.recordFailure(source.url, err);
+        lastError = err;
+        if (index < region.sources.length - 1) {
+          logger?.warn?.(`${region.key} [${source.label}] failed (${err.message}) — trying fallback`);
+        }
       }
     }
+
+    if (rolledOver) continue;
+    if (sawNotPublished) return { status: 'not-published' };
+    throw lastError;
   }
 
-  if (sawNotPublished) return { status: 'not-published' };
-  throw lastError;
+  throw new DataValidationError(`${region.key}: date changed while fetching, will retry on next run`);
 }

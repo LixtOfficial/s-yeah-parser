@@ -95,7 +95,12 @@ const region = (key, name, sources, queues = subqueues(6)) => ({
 });
 
 const list = [
-  region('kyiv', 'Київ', [outageDataUa('kyiv'), energyKs('kyiv'), kolybude('kyiv')], singleSubqueues(60)),
+  region(
+    'kyiv',
+    'Київ',
+    [outageDataUa('kyiv'), mrkaktuz('dtek-kem'), energyKs('kyiv'), kolybude('kyiv')],
+    singleSubqueues(60),
+  ),
   region('kirovohradska-oblast', 'Кіровоградська область', [
     energyKs('kirovohrad_obl'),
     kolybude('kropyvnytskyi'),
@@ -122,6 +127,7 @@ const list = [
   region('chernivetska-oblast', 'Чернівецька область', [energyKs('chernivtsi_obl'), kolybude('chernivtsi')]),
   region('kyivska-oblast', 'Київська область', [
     outageDataUa('kyiv-region'),
+    mrkaktuz('dtek-krem'),
     energyKs('kyiv_obl'),
     kolybude('kyiv-oblast'),
   ]),
@@ -133,11 +139,12 @@ const list = [
   region(
     'dnipropetrovska-oblast',
     'Дніпропетровська область',
-    [outageDataUa('dnipro'), energyKs('dnipro'), kolybude('dnipro')],
+    [outageDataUa('dnipro'), mrkaktuz('dtek-dnem'), energyKs('dnipro'), kolybude('dnipro')],
     singleSubqueues(18),
   ),
   region('zhytomyrska-oblast', 'Житомирська область', [
     oeOutageData('Zhytomyroblenergo'),
+    mrkaktuz('ztoe'),
     energyKs('zhytomyr_obl'),
     kolybude('zhytomyr'),
   ]),
@@ -161,7 +168,12 @@ const list = [
     energyKs('lviv_obl'),
     kolybude('lviv'),
   ]),
-  region('odeska-oblast', 'Одеська область', [outageDataUa('odesa'), energyKs('odesa'), kolybude('odesa')]),
+  region('odeska-oblast', 'Одеська область', [
+    outageDataUa('odesa'),
+    mrkaktuz('dtek-oem'),
+    energyKs('odesa'),
+    kolybude('odesa'),
+  ]),
   region('poltavska-oblast', 'Полтавська область', [
     outageDataUa('poltava'),
     oeOutageData('Poltavaoblenergo'),
@@ -195,10 +207,11 @@ export const REGIONS = Object.freeze(Object.fromEntries(list.map((r) => [r.key, 
 
 /** Network behaviour */
 export const HTTP = Object.freeze({
-  timeoutMs: 15_000,
-  retries: 3,
+  timeoutMs: 12_000,
+  retries: 2,
   baseDelayMs: 1_000,
   maxRetryAfterMs: 30_000,
+  circuitBreakerThreshold: 2,
   maxBytes: 5 * 1024 * 1024,
   /** Polite gap between requests to HTML sites (ms) */
   htmlRequestGapMs: 1_200,

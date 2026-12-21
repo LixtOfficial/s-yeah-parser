@@ -116,6 +116,25 @@ export function parseDateOnly(text) {
 }
 
 /**
+ * Parse Ukrainian date like "21 грудня 2026" into validated DateParts.
+ * @param {string} text
+ * @returns {DateParts | null}
+ */
+export function parseUkrainianDateOnly(text) {
+  const m = /(\d{1,2})\s+([а-яіїєґ]+)\s+(\d{4})/i.exec(text ?? '');
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = UKRAINIAN_MONTHS[m[2].toLowerCase()];
+  const year = Number(m[3]);
+  if (!month) return null;
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+/**
  * Parse an ISO-8601 date-time string into a normalized UTC ISO string.
  * @param {string | null | undefined} text
  * @returns {string | null}
@@ -127,8 +146,16 @@ export function parseIsoDateTime(text) {
 }
 
 /**
+ * Infer calendar year for a month/day relative to referenceDate across Dec/Jan boundaries.
+ */
+function inferYear(month, referenceDate) {
+  if (month === 12 && referenceDate.month === 1) return referenceDate.year - 1;
+  if (month === 1 && referenceDate.month === 12) return referenceDate.year + 1;
+  return referenceDate.year;
+}
+
+/**
  * Parse Ukrainian "18 грудня о 17:03" (without year, Kyiv wall-clock) into an ISO UTC string.
- * Infers the year from `referenceDate`, handling Dec/Jan year boundaries.
  *
  * @param {string} text
  * @param {DateParts} referenceDate
@@ -143,11 +170,47 @@ export function parseUkrainianDayTime(text, referenceDate) {
   const minute = Number(m[4]);
   if (!month) return null;
 
-  let year = referenceDate.year;
-  if (month === 12 && referenceDate.month === 1) year -= 1;
-  else if (month === 1 && referenceDate.month === 12) year += 1;
+  return validatedLocalIso({ year: inferYear(month, referenceDate), month, day, hour, minute });
+}
 
-  return validatedLocalIso({ year, month, day, hour, minute });
+/**
+ * Parse short date-time "DD.MM HH:MM" (e.g. "20.12 20:47") in Kyiv wall-clock time.
+ *
+ * @param {string} text
+ * @param {DateParts} referenceDate
+ * @returns {string | null}
+ */
+export function parseShortDateTime(text, referenceDate) {
+  const m = /(\d{2})\.(\d{2})\s+(\d{1,2}):(\d{2})/.exec(text ?? '');
+  if (!m) return null;
+  const day = Number(m[1]);
+  const month = Number(m[2]);
+  const hour = Number(m[3]);
+  const minute = Number(m[4]);
+  return validatedLocalIso({ year: inferYear(month, referenceDate), month, day, hour, minute });
+}
+
+/**
+ * Parse time-only "HH:MM" (e.g. "19:47") on `referenceDate` in Kyiv wall-clock time.
+ * If `now` is provided and the resulting time is more than 15 minutes in the future
+ * (e.g. right after midnight showing 23:55), rolls back to the previous calendar day.
+ *
+ * @param {string} text
+ * @param {DateParts} referenceDate
+ * @param {Date} [now]
+ * @returns {string | null}
+ */
+export function parseTimeOnDate(text, referenceDate, now) {
+  const m = /(?:^|\s)(\d{1,2}):(\d{2})(?:\s|$|\.)/.exec(text ?? '');
+  if (!m) return null;
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  const iso = validatedLocalIso({ ...referenceDate, hour, minute });
+  if (!iso) return null;
+  if (now && Date.parse(iso) > now.getTime() + 15 * 60 * 1000) {
+    return validatedLocalIso({ ...addDays(referenceDate, -1), hour, minute });
+  }
+  return iso;
 }
 
 /**
@@ -165,6 +228,40 @@ export function kyivMinutesOnDate(iso, date) {
   if (sameDate(p, date)) return p.hour * 60 + p.minute;
   if (sameDate(p, addDays(date, 1)) && p.hour === 0 && p.minute === 0) return 1440;
   return null;
+}
+
+/**
+ * Clip an ISO [startIso, endIso] interval to the Kyiv calendar day `date`,
+ * returning `{ start, end }` in minutes from midnight (0..1440), or `null` if
+ * the interval does not overlap `date`. Correctly handles cross-midnight
+ * intervals (e.g. 22:00 today -> 02:00 tomorrow) and DST days.
+ *
+ * @param {string} startIso
+ * @param {string} endIso
+ * @param {DateParts} date
+ * @returns {{ start: number, end: number } | null}
+ */
+export function clipIntervalToKyivDay(startIso, endIso, date) {
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return null;
+
+  const dayStartMs = localToUtcMs(date);
+  const dayEndMs = localToUtcMs(addDays(date, 1));
+  const clippedStart = Math.max(startMs, dayStartMs);
+  const clippedEnd = Math.min(endMs, dayEndMs);
+  if (clippedEnd <= clippedStart) return null;
+
+  const toMin = (ms) => {
+    if (ms >= dayEndMs) return 1440;
+    if (ms <= dayStartMs) return 0;
+    const p = partsAt(ms);
+    return Math.min(1440, p.hour * 60 + p.minute);
+  };
+
+  const start = toMin(clippedStart);
+  const end = toMin(clippedEnd);
+  return end > start ? { start, end } : null;
 }
 
 /** Format an instant as the site's "DD.MM.YYYY HH:MM" in Kyiv wall-clock time. */

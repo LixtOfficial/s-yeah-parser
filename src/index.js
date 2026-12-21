@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HTTP, REGIONS } from './config.js';
-import { fetchRegion } from './schedule.js';
+import { createOriginCircuitBreaker, fetchRegion } from './schedule.js';
 import { saveRegion } from './store.js';
 
 const OUTPUT_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'output');
@@ -50,6 +50,7 @@ async function main() {
   logger.info(`Parsing ${keys.length} region(s)...\n`);
 
   const beforeSource = createOriginThrottle();
+  const circuitBreaker = createOriginCircuitBreaker();
   const failed = [];
   const skipped = [];
 
@@ -58,7 +59,7 @@ async function main() {
     logger.info(`▶ ${region.name} (${key})`);
 
     try {
-      const outcome = await fetchRegion(region, { beforeSource, logger });
+      const outcome = await fetchRegion(region, { beforeSource, circuitBreaker, logger });
       if (outcome.status === 'unavailable') {
         skipped.push(key);
         logger.warn('no public GPV source available — skipped (previous file kept)');
