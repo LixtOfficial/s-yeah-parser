@@ -1,6 +1,6 @@
 {
   "regionId": "dnipropetrovska-oblast",
-  "lastUpdated": "2026-12-26T18:11:54.000Z",
+  "lastUpdated": "2026-12-26T11:48:00.000Z",
   "fact": {
     "data": {
       "1798236000": {
@@ -474,7 +474,7 @@
         }
       }
     },
-    "update": "26.12.2026 20:11",
+    "update": "26.12.2026 13:48",
     "today": 1798236000
   }
 }
