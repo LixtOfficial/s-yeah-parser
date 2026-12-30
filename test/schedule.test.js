@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { HttpError, NetworkError } from '../src/errors.js';
-import { createOriginCircuitBreaker, fetchRegion } from '../src/schedule.js';
+import { createOriginCircuitBreaker, fetchRegion, svitlobotQueueFile } from '../src/schedule.js';
 import { saveRegion } from '../src/store.js';
 import { kyivMidnightTimestamp } from '../src/time.js';
 import { factJsonDoc, kolybudePage } from './helpers.js';
@@ -27,12 +27,32 @@ const hybridRegion = {
     },
     { type: 'kolybude', label: 'kolybude.com', url: 'https://kolybude.com/test' },
     {
-      type: 'mrkaktuz',
-      label: 'mrkaktuz/outages-data',
-      url: 'https://raw.githubusercontent.com/mrkaktuz/outages-data/data/test.json',
+      type: 'svitlobot',
+      label: 'Svitlobot',
+      url: 'https://raw.githubusercontent.com/Svitlobot-official/timetables/main/test',
+      plainQueueFiles: false,
     },
   ],
 };
+
+const svitlobotDoc = (firstSlot = 0) => {
+  const slots = new Array(24).fill(0);
+  slots[0] = firstSlot;
+  return {
+    updated_at: '2026-12-18T16:19:00+02:00',
+    days: [{ date: '2026-12-18', slots }],
+  };
+};
+
+describe('svitlobotQueueFile', () => {
+  it('maps standard and plain Chernivtsi queue filenames', () => {
+    assert.equal(svitlobotQueueFile('1.1', false), '1.1.json');
+    assert.equal(svitlobotQueueFile('60.1', false), '60.1.json');
+    assert.equal(svitlobotQueueFile('1.1', true), '1.json');
+    assert.equal(svitlobotQueueFile('1.2', true), '2.json');
+    assert.equal(svitlobotQueueFile('6.2', true), '12.json');
+  });
+});
 
 describe('fetchRegion', () => {
   it('returns unavailable when region has no configured sources (e.g. Kherson)', async () => {
@@ -88,22 +108,11 @@ describe('fetchRegion', () => {
     assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['2'], 'first');
   });
 
-  it('falls back to mrkaktuz when primary JSON and kolybude.com fail', async () => {
+  it('falls back to Svitlobot when primary JSON and kolybude.com fail', async () => {
     const out = await fetchRegion(hybridRegion, {
       fetchJsonDoc: async (url) => {
         if (url.includes('outage-data-ua')) throw new HttpError('HTTP 503', 503);
-        return {
-          updatedAt: '2026-12-18T16:19:20+02:00',
-          status: { ok: true, code: 'ok' },
-          schedules: {
-            1.1: {
-              intervals: [
-                { start: '2026-12-18T00:00:00+02:00', end: '2026-12-18T01:00:00+02:00', kind: 'off' },
-              ],
-            },
-            1.2: { intervals: [] },
-          },
-        };
+        return url.endsWith('/1.1.json') ? svitlobotDoc(1) : svitlobotDoc(0);
       },
       fetchPage: async () => {
         throw new HttpError('HTTP 403', 403, { retryable: false });
@@ -112,9 +121,9 @@ describe('fetchRegion', () => {
       logger: silentLogger,
     });
     assert.equal(out.status, 'ok');
-    assert.equal(out.source, 'mrkaktuz/outages-data');
+    assert.equal(out.source, 'Svitlobot');
     assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['1'], 'no');
-    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.1']['2'], 'yes');
+    assert.equal(out.result.fact.data[TODAY_TS]['GPV1.2']['1'], 'yes');
   });
 
   it('reports not-published when all sources return not-published (e.g. midnight cache lag)', async () => {
@@ -156,11 +165,7 @@ describe('fetchRegion', () => {
       kolybudeCalls++;
       throw new HttpError('HTTP 403', 403, { retryable: false });
     };
-    const fetchJsonDoc = async () => ({
-      updatedAt: '2026-12-18T16:19:20+02:00',
-      status: { ok: true, code: 'ok' },
-      schedules: { 1.1: { intervals: [] }, 1.2: { intervals: [] } },
-    });
+    const fetchJsonDoc = async () => svitlobotDoc(0);
 
     for (let i = 0; i < 3; i++) {
       const out = await fetchRegion(region, {
@@ -170,7 +175,7 @@ describe('fetchRegion', () => {
         now: NOW,
         logger: silentLogger,
       });
-      assert.equal(out.source, 'mrkaktuz/outages-data');
+      assert.equal(out.source, 'Svitlobot');
     }
     // 403 trips immediately on attempt 1 -> regions 2 and 3 skip kolybude.com in 0ms.
     assert.equal(kolybudeCalls, 1);

@@ -3,8 +3,9 @@ export const TIMEZONE = 'Europe/Kyiv';
 export const OUTAGE_DATA_UA_BASE =
   'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data';
 export const OE_OUTAGE_DATA_BASE = 'https://raw.githubusercontent.com/yaroslav2901/OE_OUTAGE_DATA/main/data';
+export const EOS_UA_BASE = 'https://raw.githubusercontent.com/oldevnet/eos_ua/main/data';
 export const VOE_VINNYTSIA_BASE = 'https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data';
-export const MRKAKTUZ_BASE = 'https://raw.githubusercontent.com/mrkaktuz/outages-data/data';
+export const SVITLOBOT_BASE = 'https://raw.githubusercontent.com/Svitlobot-official/timetables/main';
 export const KOLYBUDE_BASE = 'https://kolybude.com';
 
 export const ALLOWED_ORIGINS = Object.freeze([
@@ -13,12 +14,13 @@ export const ALLOWED_ORIGINS = Object.freeze([
 ]);
 
 /**
- * @typedef {'fact-json' | 'mrkaktuz' | 'kolybude'} SourceType
+ * @typedef {'fact-json' | 'kolybude' | 'svitlobot'} SourceType
  *
  * @typedef {object} RegionSource
  * @property {SourceType} type
- * @property {string} label     Short source label for logs
- * @property {string} url       Full URL to fetch
+ * @property {string} label               Short source label for logs
+ * @property {string} url                 Full URL (or base dir URL for `svitlobot`)
+ * @property {boolean} [plainQueueFiles]  For `svitlobot`: map 1.1..6.2 -> 1.json..12.json (Chernivtsi)
  *
  * @typedef {object} Region
  * @property {string} key       CLI/output key
@@ -52,6 +54,14 @@ const oeOutageData = (file) =>
   });
 
 /** @returns {RegionSource} */
+const eosUa = (file) =>
+  Object.freeze({
+    type: 'fact-json',
+    label: 'oldevnet/eos_ua',
+    url: `${EOS_UA_BASE}/${file}.json`,
+  });
+
+/** @returns {RegionSource} */
 const voeVinnytsia = () =>
   Object.freeze({
     type: 'fact-json',
@@ -60,19 +70,20 @@ const voeVinnytsia = () =>
   });
 
 /** @returns {RegionSource} */
-const mrkaktuz = (file) =>
-  Object.freeze({
-    type: 'mrkaktuz',
-    label: 'mrkaktuz/outages-data',
-    url: `${MRKAKTUZ_BASE}/${file}.json`,
-  });
-
-/** @returns {RegionSource} */
 const kolybude = (slug) =>
   Object.freeze({
     type: 'kolybude',
     label: 'kolybude.com',
     url: `${KOLYBUDE_BASE}/${slug}`,
+  });
+
+/** @returns {RegionSource} */
+const svitlobot = (slug, plainQueueFiles = false) =>
+  Object.freeze({
+    type: 'svitlobot',
+    label: 'Svitlobot',
+    url: `${SVITLOBOT_BASE}/${slug}`,
+    plainQueueFiles,
   });
 
 /** @returns {Region} */
@@ -85,75 +96,136 @@ const region = (key, name, sources, queues = subqueues(6)) => ({
 });
 
 const list = [
-  region('kyiv', 'Київ', [outageDataUa('kyiv'), kolybude('kyiv'), mrkaktuz('dtek-kem')], singleSubqueues(60)),
-  region('kirovohradska-oblast', 'Кіровоградська область', [kolybude('kropyvnytskyi')]),
-  region('kharkivska-oblast', 'Харківська область', [oeOutageData('Kharkivoblenerho'), kolybude('kharkiv')]),
-  region('cherkaska-oblast', 'Черкаська область', [oeOutageData('Cherkasyoblenergo'), kolybude('cherkasy')]),
-  region('volynska-oblast', 'Волинська область', [kolybude('lutsk')]),
-  region('sumska-oblast', 'Сумська область', [kolybude('sumy')]),
-  region('mykolaivska-oblast', 'Миколаївська область', [kolybude('mykolaiv'), mrkaktuz('mykolaiv')]),
+  region('kyiv', 'Київ', [outageDataUa('kyiv'), kolybude('kyiv'), svitlobot('kyiv')], singleSubqueues(60)),
+  region('kirovohradska-oblast', 'Кіровоградська область', [
+    outageDataUa('kirovohrad'),
+    eosUa('Kirovohradoblenerho'),
+    kolybude('kropyvnytskyi'),
+    svitlobot('kirovohrad'),
+  ]),
+  region('kharkivska-oblast', 'Харківська область', [
+    outageDataUa('kharkiv'),
+    oeOutageData('Kharkivoblenerho'),
+    kolybude('kharkiv'),
+    svitlobot('kharkiv'),
+  ]),
+  region('cherkaska-oblast', 'Черкаська область', [
+    outageDataUa('cherkasy'),
+    oeOutageData('Cherkasyoblenergo'),
+    kolybude('cherkasy'),
+    svitlobot('cherkasy'),
+  ]),
+  region('volynska-oblast', 'Волинська область', [
+    outageDataUa('volyn'),
+    eosUa('Volynoblenerho'),
+    kolybude('lutsk'),
+    svitlobot('volyn'),
+  ]),
+  region('sumska-oblast', 'Сумська область', [
+    outageDataUa('sumy'),
+    eosUa('Sumyoblenerho'),
+    kolybude('sumy'),
+    svitlobot('sumy'),
+  ]),
+  region('mykolaivska-oblast', 'Миколаївська область', [
+    outageDataUa('mykolaiv'),
+    eosUa('Mykolaivoblenerho'),
+    kolybude('mykolaiv'),
+    svitlobot('mykolaiv'),
+  ]),
   // Kherson Oblast currently has no public GPV schedule source; skipped without failing workflow.
   region('khersonska-oblast', 'Херсонська область', []),
-  region('chernivetska-oblast', 'Чернівецька область', [kolybude('chernivtsi')]),
+  region('chernivetska-oblast', 'Чернівецька область', [
+    outageDataUa('chernivtsi'),
+    eosUa('Chernivtsioblenerho'),
+    kolybude('chernivtsi'),
+    svitlobot('chernivtsi', true),
+  ]),
   region('kyivska-oblast', 'Київська область', [
     outageDataUa('kyiv-region'),
     kolybude('kyiv-oblast'),
-    mrkaktuz('dtek-krem'),
+    svitlobot('kyiv_oblast'),
   ]),
-  region('vinnytska-oblast', 'Вінницька область', [voeVinnytsia(), kolybude('vinnytsia')]),
+  region('vinnytska-oblast', 'Вінницька область', [
+    voeVinnytsia(),
+    outageDataUa('vinnytsia'),
+    eosUa('Vinnytsiaoblenerho'),
+    kolybude('vinnytsia'),
+    svitlobot('vinnytsia'),
+  ]),
   region(
     'dnipropetrovska-oblast',
     'Дніпропетровська область',
-    [outageDataUa('dnipro'), kolybude('dnipro'), mrkaktuz('dtek-dnem')],
+    [outageDataUa('dnipro'), kolybude('dnipro'), svitlobot('dnipro_dtek')],
     singleSubqueues(18),
   ),
   region('zhytomyrska-oblast', 'Житомирська область', [
+    outageDataUa('zhytomyr'),
     oeOutageData('Zhytomyroblenergo'),
     kolybude('zhytomyr'),
-    mrkaktuz('ztoe'),
+    svitlobot('zhytomyr'),
   ]),
   region('zakarpatska-oblast', 'Закарпатська область', [
+    outageDataUa('zakarpattia'),
     oeOutageData('Zakarpattiaoblenerho'),
     kolybude('uzhhorod'),
+    svitlobot('zakarpattia'),
   ]),
   region('zaporizka-oblast', 'Запорізька область', [
+    outageDataUa('zaporizhzhia'),
     oeOutageData('Zaporizhzhiaoblenergo'),
     kolybude('zaporizhzhia'),
+    svitlobot('zaporizhzhia'),
   ]),
   region('ivano-frankivska-oblast', 'Івано-Франківська область', [
+    outageDataUa('ivano-frankivsk'),
     oeOutageData('Prykarpattiaoblenerho'),
     kolybude('ivano-frankivsk'),
+    svitlobot('ivano_frankivsk'),
   ]),
-  region('lvivska-oblast', 'Львівська область', [oeOutageData('Lvivoblenerho'), kolybude('lviv')]),
-  region('odeska-oblast', 'Одеська область', [
-    outageDataUa('odesa'),
-    kolybude('odesa'),
-    mrkaktuz('dtek-oem'),
+  region('lvivska-oblast', 'Львівська область', [
+    outageDataUa('lviv'),
+    oeOutageData('Lvivoblenerho'),
+    kolybude('lviv'),
+    svitlobot('lviv'),
   ]),
+  region('odeska-oblast', 'Одеська область', [outageDataUa('odesa'), kolybude('odesa'), svitlobot('odesa')]),
   region('poltavska-oblast', 'Полтавська область', [
     outageDataUa('poltava'),
     oeOutageData('Poltavaoblenergo'),
     kolybude('poltava'),
+    svitlobot('poltava'),
   ]),
-  region('rivnenska-oblast', 'Рівненська область', [oeOutageData('Rivneoblenergo'), kolybude('rivne')]),
+  region('rivnenska-oblast', 'Рівненська область', [
+    outageDataUa('rivne'),
+    oeOutageData('Rivneoblenergo'),
+    kolybude('rivne'),
+    svitlobot('rivne'),
+  ]),
   region('ternopilska-oblast', 'Тернопільська область', [
+    outageDataUa('ternopil'),
     oeOutageData('Ternopiloblenerho'),
     kolybude('ternopil'),
+    svitlobot('ternopil'),
   ]),
   region('khmelnytska-oblast', 'Хмельницька область', [
+    outageDataUa('khmelnytskyi'),
     oeOutageData('Khmelnytskoblenerho'),
     kolybude('khmelnytskyi'),
+    svitlobot('khmelnytskyi'),
   ]),
   region('chernihivska-oblast', 'Чернігівська область', [
+    outageDataUa('chernihiv'),
     oeOutageData('Chernihivoblenergo'),
     kolybude('chernihiv'),
+    svitlobot('chernihiv'),
   ]),
 ];
 
 /** @type {Readonly<Record<string, Region>>} */
 export const REGIONS = Object.freeze(Object.fromEntries(list.map((r) => [r.key, Object.freeze(r)])));
 
-/** Network behaviour */
+/** Network & concurrency behaviour */
 export const HTTP = Object.freeze({
   timeoutMs: 12_000,
   retries: 2,
@@ -161,10 +233,14 @@ export const HTTP = Object.freeze({
   maxRetryAfterMs: 30_000,
   circuitBreakerThreshold: 2,
   maxBytes: 5 * 1024 * 1024,
+  /** Max regions fetched concurrently (HTML hosts remain strictly serialized by origin) */
+  regionConcurrency: 4,
+  /** Max per-queue JSON files fetched concurrently for Svitlobot fallback */
+  svitlobotConcurrency: 6,
   /** Polite gap between requests to HTML sites (ms) */
   htmlRequestGapMs: 800,
   /** Short gap between GitHub raw CDN requests (ms) */
-  requestGapMs: 50,
+  requestGapMs: 25,
   userAgent:
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 });

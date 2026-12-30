@@ -3,7 +3,6 @@ import { DataValidationError, LayoutChangedError } from './errors.js';
 import { offRangesToIntervals, parseClock } from './slots.js';
 import {
   addDays,
-  clipIntervalToKyivDay,
   kyivMidnightTimestamp,
   parseIsoDateTime,
   parseShortDateTime,
@@ -48,7 +47,13 @@ const SLOT_VALUE_MAP = Object.freeze({
   msecond: 'second',
 });
 
+/** @type {readonly import('./slots.js').SlotValue[]} */
+const SVITLOBOT_SLOTS = Object.freeze(['yes', 'no', 'first', 'second']);
+
 const HOURS = Array.from({ length: 24 }, (_, i) => String(i + 1));
+
+const pad2 = (n) => String(n).padStart(2, '0');
+const isoDateKey = ({ year, month, day }) => `${year}-${pad2(month)}-${pad2(day)}`;
 
 /**
  * @typedef {import('./slots.js').Interval} Interval
@@ -66,7 +71,7 @@ const HOURS = Array.from({ length: 24 }, (_, i) => String(i + 1));
 
 /**
  * Normalize a raw queue identifier into "N.M" form.
- * Maps plain 1..12 numbers (Chernivtsi "Черга 1".."Черга 12") to "1.1".."6.2".
+ * Maps plain 1..12 numbers (Chernivtsi "1".."12" / "GPV1".."GPV12") to "1.1".."6.2".
  *
  * @param {string} raw
  * @returns {string | null}
@@ -277,6 +282,8 @@ export function parseKolybudePage(html, todayDate, now) {
 
 /**
  * Validate and normalize a single day's GPV map from a fact-json feed.
+ * Accepts canonical `GPV1.1` keys as well as Chernivtsi `GPV1..GPV12` and `1..12`.
+ *
  * @param {unknown} rawDay
  * @param {Region} region
  * @param {string} label
@@ -286,7 +293,19 @@ function normalizeFactDay(rawDay, region, label) {
   if (!rawDay || typeof rawDay !== 'object' || Array.isArray(rawDay)) {
     throw new DataValidationError(`${region.key} (${label}): invalid day data object`);
   }
-  const dayObj = /** @type {Record<string, unknown>} */ (rawDay);
+
+  /** @type {Record<string, unknown>} */
+  const dayObj = {};
+  for (const [rawKey, val] of Object.entries(rawDay)) {
+    const stripped = rawKey.replace(/^GPV/i, '');
+    const id = normalizeQueueId(stripped);
+    if (!id) continue;
+    const canonical = `GPV${id}`;
+    // Prefer explicit N.M keys if both forms were ever present
+    if (!Object.hasOwn(dayObj, canonical) || stripped.includes('.')) {
+      dayObj[canonical] = val;
+    }
+  }
 
   const missing = region.queues.filter((id) => !Object.hasOwn(dayObj, `GPV${id}`));
   if (missing.length > 0) {
@@ -322,9 +341,10 @@ function normalizeFactDay(rawDay, region, label) {
 
 /**
  * Parse a `fact.data` JSON feed (uapowerguardkit/outage-data-ua,
- * yaroslav2901/OE_OUTAGE_DATA, vn-progr/gpv-voe-vinnytsia).
+ * yaroslav2901/OE_OUTAGE_DATA, oldevnet/eos_ua, vn-progr/gpv-voe-vinnytsia).
  *
- * Normalizes UTC-midnight day keys to Kyiv-midnight keys and maps `maybe`/`mfirst`/`msecond`
+ * Normalizes UTC-midnight day keys to Kyiv-midnight keys, maps Chernivtsi
+ * `GPV1..12`/`1..12` keys to `GPV1.1..GPV6.2`, and maps `maybe`/`mfirst`/`msecond`
  * strictly onto `yes`/`no`/`first`/`second`.
  *
  * @param {unknown} json
@@ -390,65 +410,96 @@ export function parseFactJson(json, region, todayDate, now, logger) {
 }
 
 /**
- * Parse a `mrkaktuz/outages-data` JSON document (e.g. mykolaiv.json, dtek-*.json).
- * Clips intervals across Kyiv midnight boundaries so cross-midnight outages are preserved.
+ * Convert a 24-element Svitlobot slot array (`0|1|2|3`) into our hourly map (`"1".."24"`).
+ */
+function parseSvitlobotSlots(slots, context) {
+  if (!Array.isArray(slots) || slots.length !== 24) {
+    throw new DataValidationError(`${context}: expected 24 hourly slots`);
+  }
+  /** @type {Record<string, SlotValue>} */
+  const out = {};
+  for (let i = 0; i < 24; i++) {
+    const mapped = Number.isInteger(slots[i]) ? SVITLOBOT_SLOTS[slots[i]] : undefined;
+    if (!mapped) {
+      throw new DataValidationError(`${context} hour ${i + 1}: invalid Svitlobot slot "${String(slots[i])}"`);
+    }
+    out[String(i + 1)] = mapped;
+  }
+  return out;
+}
+
+/**
+ * Parse a collection of `Svitlobot-official/timetables` per-queue JSON documents
+ * for one region (CC BY 4.0 — https://svitlobot.in.ua).
  *
- * @param {unknown} json
+ * @param {Record<string, unknown>} queueDocs  Map of queue id (e.g. "1.1") -> parsed JSON
  * @param {Region} region
  * @param {DateParts} todayDate
- * @returns {{ updatedAt: string, todayQueues: Record<string, Interval[]>, tomorrowQueues: Record<string, Interval[]> | null }}
+ * @returns {{ updatedAt: string, days: Record<string, DayData>, tomorrow: boolean }}
  */
-export function parseMrkaktuzJson(json, region, todayDate) {
-  if (!json || typeof json !== 'object' || Array.isArray(json)) {
-    throw new DataValidationError(`${region.key}: expected mrkaktuz JSON object`);
-  }
-  const doc = /** @type {Record<string, any>} */ (json);
-  if (doc.status?.ok !== true) {
-    throw new DataValidationError(`${region.key}: mrkaktuz status not ok (${doc.status?.code ?? 'unknown'})`);
-  }
-  if (!doc.schedules || typeof doc.schedules !== 'object') {
-    throw new DataValidationError(`${region.key}: mrkaktuz JSON missing schedules`);
-  }
+export function parseSvitlobotQueues(queueDocs, region, todayDate) {
+  const todayKey = isoDateKey(todayDate);
+  const tomorrowKey = isoDateKey(addDays(todayDate, 1));
+  const todayTs = kyivMidnightTimestamp(todayDate);
+  const tomorrowTs = kyivMidnightTimestamp(addDays(todayDate, 1));
 
-  const updatedAt = parseIsoDateTime(doc.updatedAt) ?? parseSiteDateTime(doc.status?.sourceUpdatedAt ?? '');
-  if (!updatedAt) {
-    throw new DataValidationError(`${region.key}: mrkaktuz JSON missing valid updatedAt`);
-  }
+  /** @type {DayData} */
+  const todayData = {};
+  /** @type {DayData} */
+  const tomorrowData = {};
+  let allHaveTomorrow = true;
+  let latestUpdatedMs = -Infinity;
 
-  const tomorrowDate = addDays(todayDate, 1);
-
-  const extractForDate = (date) => {
-    /** @type {Record<string, Interval[]>} */
-    const queues = {};
-    let totalOffRanges = 0;
-
-    for (const id of region.queues) {
-      const entry = doc.schedules[id];
-      if (!entry || !Array.isArray(entry.intervals)) {
-        throw new DataValidationError(`${region.key}: mrkaktuz JSON missing schedule for queue ${id}`);
-      }
-      const offRanges = [];
-      for (const iv of entry.intervals) {
-        if (iv.kind !== 'off' && iv.kind !== 'possible') continue;
-        const clipped = clipIntervalToKyivDay(iv.start, iv.end, date);
-        if (clipped) offRanges.push(clipped);
-      }
-      totalOffRanges += offRanges.length;
-      queues[id] = offRangesToIntervals(offRanges);
+  for (const id of region.queues) {
+    const raw = queueDocs[id];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DataValidationError(`${region.key}: Svitlobot missing document for queue ${id}`);
     }
-    return { queues, totalOffRanges };
-  };
+    const doc = /** @type {Record<string, any>} */ (raw);
+    if (!Array.isArray(doc.days)) {
+      throw new DataValidationError(`${region.key}: Svitlobot queue ${id} missing days array`);
+    }
 
-  const today = extractForDate(todayDate);
-  const updatedOnToday = sameDate(toKyivDate(new Date(updatedAt)), todayDate);
-  if (today.totalOffRanges === 0 && !updatedOnToday) {
-    throw new DataValidationError(`${region.key}: mrkaktuz data appears stale (${updatedAt})`);
+    const iso = parseIsoDateTime(doc.source_updated_at) ?? parseIsoDateTime(doc.updated_at);
+    if (iso) {
+      const ms = Date.parse(iso);
+      if (ms > latestUpdatedMs) latestUpdatedMs = ms;
+    }
+
+    const todayEntry = doc.days.find((d) => d && d.date === todayKey);
+    if (!todayEntry || !Array.isArray(todayEntry.slots)) {
+      throw new DataValidationError(`${region.key}: Svitlobot queue ${id} has no slots for ${todayKey}`);
+    }
+    todayData[`GPV${id}`] = parseSvitlobotSlots(todayEntry.slots, `${region.key} Svitlobot ${id} today`);
+
+    if (allHaveTomorrow) {
+      const tomEntry = doc.days.find((d) => d && d.date === tomorrowKey);
+      if (tomEntry && Array.isArray(tomEntry.slots)) {
+        try {
+          tomorrowData[`GPV${id}`] = parseSvitlobotSlots(
+            tomEntry.slots,
+            `${region.key} Svitlobot ${id} tomorrow`,
+          );
+        } catch {
+          allHaveTomorrow = false;
+        }
+      } else {
+        allHaveTomorrow = false;
+      }
+    }
   }
 
-  const tomorrow = extractForDate(tomorrowDate);
+  if (!Number.isFinite(latestUpdatedMs)) {
+    throw new DataValidationError(`${region.key}: Svitlobot documents have no valid update timestamp`);
+  }
+
+  /** @type {Record<string, DayData>} */
+  const days = { [todayTs]: todayData };
+  if (allHaveTomorrow) days[tomorrowTs] = tomorrowData;
+
   return {
-    updatedAt,
-    todayQueues: today.queues,
-    tomorrowQueues: tomorrow.totalOffRanges > 0 ? tomorrow.queues : null,
+    updatedAt: new Date(latestUpdatedMs).toISOString(),
+    days,
+    tomorrow: allHaveTomorrow,
   };
 }

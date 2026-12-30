@@ -1,7 +1,7 @@
 import { HTTP } from './config.js';
 import { DataValidationError, HttpError, NetworkError } from './errors.js';
 import { fetchHtml, fetchJson } from './http.js';
-import { parseFactJson, parseKolybudePage, parseMrkaktuzJson } from './parser.js';
+import { parseFactJson, parseKolybudePage, parseSvitlobotQueues } from './parser.js';
 import { toHourlySlots } from './slots.js';
 import { addDays, formatSiteDateTime, kyivMidnightTimestamp, sameDate, toKyivDate } from './time.js';
 
@@ -23,9 +23,9 @@ const fmt = (minutes) => `${pad2(Math.floor(minutes / 60))}:${pad2(minutes % 60)
  */
 
 /**
- * Per-run origin circuit breaker. Trips immediately on long HTTP 429 rate-limit
- * bans or after `threshold` consecutive host-level failures (timeouts, network
- * errors, 5xx) so subsequent regions fail over to healthy fallbacks in 0ms.
+ * Per-run origin circuit breaker. Trips immediately on HTTP 403 or long HTTP 429
+ * rate-limit bans, or after `threshold` consecutive host-level failures (timeouts,
+ * network errors, 5xx) so subsequent regions fail over to healthy fallbacks in 0ms.
  *
  * @param {number} [threshold]
  */
@@ -68,6 +68,40 @@ export function createOriginCircuitBreaker(threshold = HTTP.circuitBreakerThresh
       }
     },
   };
+}
+
+/**
+ * Run async work over `items` with at most `limit` concurrent promises.
+ * @template T, R
+ * @param {readonly T[]} items
+ * @param {number} limit
+ * @param {(item: T, index: number) => Promise<R>} worker
+ * @returns {Promise<R[]>}
+ */
+export async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const count = Math.min(Math.max(1, limit), items.length);
+
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      while (next < items.length) {
+        const idx = next++;
+        results[idx] = await worker(items[idx], idx);
+      }
+    }),
+  );
+  return results;
+}
+
+/**
+ * Map a canonical queue id (e.g. "1.1") to its filename in `Svitlobot-official/timetables`.
+ * Chernivtsi uses plain 1..12 filenames (`plainQueueFiles: true`).
+ */
+export function svitlobotQueueFile(queueId, plainQueueFiles = false) {
+  if (!plainQueueFiles) return `${queueId}.json`;
+  const [major, minor] = queueId.split('.').map(Number);
+  return `${(major - 1) * 2 + minor}.json`;
 }
 
 /**
@@ -168,18 +202,28 @@ async function fetchFromSource(region, source, { startDate, now, fetchPage, fetc
     };
   }
 
-  if (source.type === 'mrkaktuz') {
-    const json = await fetchJsonDoc(source.url, { logger });
-    const parsed = parseMrkaktuzJson(json, region, startDate);
-    const assembled = assembleFromIntervals(
-      region,
-      startDate,
-      parsed.updatedAt,
-      parsed.todayQueues,
-      parsed.tomorrowQueues,
-      logger,
-    );
-    return { status: 'ok', source: source.label, ...assembled };
+  if (source.type === 'svitlobot') {
+    /** @type {Record<string, unknown>} */
+    const queueDocs = {};
+    await mapWithConcurrency(region.queues, HTTP.svitlobotConcurrency, async (id) => {
+      const file = svitlobotQueueFile(id, source.plainQueueFiles);
+      queueDocs[id] = await fetchJsonDoc(`${source.url}/${file}`, { logger });
+    });
+    const parsed = parseSvitlobotQueues(queueDocs, region, startDate);
+    return {
+      status: 'ok',
+      source: source.label,
+      tomorrow: parsed.tomorrow,
+      result: {
+        regionId: region.path,
+        lastUpdated: parsed.updatedAt,
+        fact: {
+          data: parsed.days,
+          update: formatSiteDateTime(parsed.updatedAt),
+          today: kyivMidnightTimestamp(startDate),
+        },
+      },
+    };
   }
 
   const html = await fetchPage(source.url, { logger });

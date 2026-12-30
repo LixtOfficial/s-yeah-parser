@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { DataValidationError, LayoutChangedError } from '../src/errors.js';
-import { normalizeQueueId, parseFactJson, parseKolybudePage, parseMrkaktuzJson } from '../src/parser.js';
+import { normalizeQueueId, parseFactJson, parseKolybudePage, parseSvitlobotQueues } from '../src/parser.js';
 import { kyivMidnightTimestamp } from '../src/time.js';
-import { factJsonDoc, kolybudePage } from './helpers.js';
+import { allYesHours, factJsonDoc, kolybudePage } from './helpers.js';
 
 const TODAY = { year: 2026, month: 12, day: 18 };
 const TODAY_TS = kyivMidnightTimestamp(TODAY);
@@ -134,6 +134,23 @@ describe('parseFactJson', () => {
     assert.equal(parsed.days[TODAY_TS]['GPV1.1']['4'], 'no');
   });
 
+  it('maps Chernivtsi GPV1..GPV12 and plain 1..12 keys to canonical GPV1.1..GPV6.2', () => {
+    const docGpv = {
+      lastUpdated: '2026-12-18T14:00:00.000Z',
+      fact: { data: { [TODAY_TS]: { GPV1: allYesHours({ 1: 'no' }), GPV2: allYesHours() } } },
+    };
+    const p1 = parseFactJson(docGpv, TEST_REGION, TODAY, NOW);
+    assert.equal(p1.days[TODAY_TS]['GPV1.1']['1'], 'no');
+    assert.equal(p1.days[TODAY_TS]['GPV1.2']['1'], 'yes');
+
+    const docPlain = {
+      lastUpdated: '2026-12-18T14:00:00.000Z',
+      fact: { data: { [TODAY_TS]: { 1: allYesHours({ 2: 'first' }), 2: allYesHours() } } },
+    };
+    const p2 = parseFactJson(docPlain, TEST_REGION, TODAY, NOW);
+    assert.equal(p2.days[TODAY_TS]['GPV1.1']['2'], 'first');
+  });
+
   it('falls back to lastUpdated when fact.update is erroneously in the future', () => {
     const doc = factJsonDoc({
       todayTs: TODAY_TS,
@@ -153,57 +170,56 @@ describe('parseFactJson', () => {
   });
 });
 
-describe('parseMrkaktuzJson', () => {
-  it('converts ISO off/possible intervals into contiguous full-day intervals', () => {
-    const doc = {
-      updatedAt: '2026-12-18T16:19:20+02:00',
-      status: { ok: true, code: 'ok' },
-      schedules: {
-        1.1: {
-          intervals: [
-            { start: '2026-12-18T00:00:00+02:00', end: '2026-12-18T00:30:00+02:00', kind: 'possible' },
-            { start: '2026-12-18T00:30:00+02:00', end: '2026-12-18T01:30:00+02:00', kind: 'off' },
-          ],
-        },
-        1.2: { intervals: [] },
+describe('parseSvitlobotQueues', () => {
+  const zeroSlots = () => new Array(24).fill(0);
+
+  it('maps 0/1/2/3 slots to yes/no/first/second and includes tomorrow when all queues have it', () => {
+    const slots1 = zeroSlots();
+    slots1[0] = 1; // no
+    slots1[1] = 2; // first
+    slots1[2] = 3; // second
+
+    const docs = {
+      1.1: {
+        updated_at: '2026-12-18T16:10:00+02:00',
+        source_updated_at: '2026-12-18T16:05:00+02:00',
+        days: [
+          { date: '2026-12-18', slots: slots1 },
+          { date: '2026-12-19', slots: zeroSlots() },
+        ],
+      },
+      1.2: {
+        updated_at: '2026-12-18T16:20:00+02:00',
+        days: [
+          { date: '2026-12-18', slots: zeroSlots() },
+          { date: '2026-12-19', slots: zeroSlots() },
+        ],
       },
     };
-    const parsed = parseMrkaktuzJson(doc, TEST_REGION, TODAY);
-    assert.equal(parsed.updatedAt, '2026-12-18T14:19:20.000Z');
-    assert.deepEqual(parsed.todayQueues['1.1'], [
-      { start: 0, end: 90, isOn: false },
-      { start: 90, end: 1440, isOn: true },
-    ]);
-    assert.deepEqual(parsed.todayQueues['1.2'], [{ start: 0, end: 1440, isOn: true }]);
-    assert.equal(parsed.tomorrowQueues, null);
+
+    const parsed = parseSvitlobotQueues(docs, TEST_REGION, TODAY);
+    assert.equal(parsed.tomorrow, true);
+    assert.equal(parsed.updatedAt, '2026-12-18T14:20:00.000Z');
+    assert.deepEqual(Object.keys(parsed.days).map(Number), [TODAY_TS, TOMORROW_TS]);
+    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['1'], 'no');
+    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['2'], 'first');
+    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['3'], 'second');
+    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['4'], 'yes');
   });
 
-  it('clips cross-midnight intervals cleanly across today and tomorrow', () => {
-    const doc = {
-      updatedAt: '2026-12-18T16:19:20+02:00',
-      status: { ok: true, code: 'ok' },
-      schedules: {
-        1.1: {
-          intervals: [{ start: '2026-12-18T22:00:00+02:00', end: '2026-12-19T02:00:00+02:00', kind: 'off' }],
-        },
-        1.2: { intervals: [] },
-      },
+  it('rejects null today slots or invalid slot numbers', () => {
+    const missingToday = {
+      1.1: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: null }] },
+      1.2: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: zeroSlots() }] },
     };
-    const parsed = parseMrkaktuzJson(doc, TEST_REGION, TODAY);
-    assert.deepEqual(parsed.todayQueues['1.1'], [
-      { start: 0, end: 1320, isOn: true },
-      { start: 1320, end: 1440, isOn: false },
-    ]);
-    assert.deepEqual(parsed.tomorrowQueues['1.1'], [
-      { start: 0, end: 120, isOn: false },
-      { start: 120, end: 1440, isOn: true },
-    ]);
-  });
+    assert.throws(() => parseSvitlobotQueues(missingToday, TEST_REGION, TODAY), DataValidationError);
 
-  it('rejects status.ok !== true', () => {
-    assert.throws(
-      () => parseMrkaktuzJson({ status: { ok: false }, schedules: {} }, TEST_REGION, TODAY),
-      DataValidationError,
-    );
+    const badVal = zeroSlots();
+    badVal[5] = 9;
+    const badDocs = {
+      1.1: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: badVal }] },
+      1.2: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: zeroSlots() }] },
+    };
+    assert.throws(() => parseSvitlobotQueues(badDocs, TEST_REGION, TODAY), DataValidationError);
   });
 });
