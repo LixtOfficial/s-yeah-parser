@@ -6,7 +6,7 @@ Hybrid parser of power-outage schedules for Kyiv and oblasts of Ukraine. Writes 
 
 Every active region uses pure GitHub CDN JSON feeds first and falls back automatically across multiple independent sources:
 
-- **All 22 active regions (primary JSON):** [`uapowerguardkit/outage-data-ua`](https://github.com/uapowerguardkit/outage-data-ua) (plus [`vn-progr/gpv-voe-vinnytsia`](https://github.com/vn-progr/gpv-voe-vinnytsia) as primary for Vinnytsia).
+- **All 22 active regions (primary JSON):** [`uapowerguardkit/outage-data-ua`](https://github.com/uapowerguardkit/outage-data-ua) (and [`oldevnet/eos_ua`](https://github.com/oldevnet/eos_ua) for Mykolaiv).
 - **Secondary JSON feeds:**
   - [`oldevnet/eos_ua`](https://github.com/oldevnet/eos_ua) for Volyn, Sumy, Kirovohrad, Chernivtsi, Mykolaiv, and Vinnytsia.
   - [`yaroslav2901/OE_OUTAGE_DATA`](https://github.com/yaroslav2901/OE_OUTAGE_DATA) for Cherkasy, Chernihiv, Kharkiv, Khmelnytskyi, Lviv, Ivano-Frankivsk, Poltava, Rivne, Ternopil, Zakarpattia, Zaporizhzhia, and Zhytomyr.

@@ -131,7 +131,7 @@ describe('parseFactJson', () => {
     assert.equal(parsed.days[TODAY_TS]['GPV1.1']['1'], 'no');
     assert.equal(parsed.days[TODAY_TS]['GPV1.1']['2'], 'first');
     assert.equal(parsed.days[TODAY_TS]['GPV1.1']['3'], 'second');
-    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['4'], 'no');
+    assert.equal(parsed.days[TODAY_TS]['GPV1.1']['4'], 'yes');
   });
 
   it('maps Chernivtsi GPV1..GPV12 and plain 1..12 keys to canonical GPV1.1..GPV6.2', () => {

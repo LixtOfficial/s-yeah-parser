@@ -42,7 +42,9 @@ const SLOT_VALUE_MAP = Object.freeze({
   no: 'no',
   first: 'first',
   second: 'second',
-  maybe: 'no',
+  // "maybe" marks optional yellow zones (not guaranteed outages, e.g. 10h/day in Mykolaiv);
+  // "mfirst"/"msecond" are 30-min switching borders next to guaranteed outages.
+  maybe: 'yes',
   mfirst: 'first',
   msecond: 'second',
 });

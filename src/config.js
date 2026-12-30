@@ -4,7 +4,6 @@ export const OUTAGE_DATA_UA_BASE =
   'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data';
 export const OE_OUTAGE_DATA_BASE = 'https://raw.githubusercontent.com/yaroslav2901/OE_OUTAGE_DATA/main/data';
 export const EOS_UA_BASE = 'https://raw.githubusercontent.com/oldevnet/eos_ua/main/data';
-export const VOE_VINNYTSIA_BASE = 'https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data';
 export const SVITLOBOT_BASE = 'https://raw.githubusercontent.com/Svitlobot-official/timetables/main';
 export const KOLYBUDE_BASE = 'https://kolybude.com';
 
@@ -59,14 +58,6 @@ const eosUa = (file) =>
     type: 'fact-json',
     label: 'oldevnet/eos_ua',
     url: `${EOS_UA_BASE}/${file}.json`,
-  });
-
-/** @returns {RegionSource} */
-const voeVinnytsia = () =>
-  Object.freeze({
-    type: 'fact-json',
-    label: 'gpv-voe-vinnytsia',
-    url: `${VOE_VINNYTSIA_BASE}/Vinnytsiaoblenerho.json`,
   });
 
 /** @returns {RegionSource} */
@@ -128,8 +119,8 @@ const list = [
     svitlobot('sumy'),
   ]),
   region('mykolaivska-oblast', 'Миколаївська область', [
-    outageDataUa('mykolaiv'),
     eosUa('Mykolaivoblenerho'),
+    outageDataUa('mykolaiv'),
     kolybude('mykolaiv'),
     svitlobot('mykolaiv'),
   ]),
@@ -147,7 +138,6 @@ const list = [
     svitlobot('kyiv_oblast'),
   ]),
   region('vinnytska-oblast', 'Вінницька область', [
-    voeVinnytsia(),
     outageDataUa('vinnytsia'),
     eosUa('Vinnytsiaoblenerho'),
     kolybude('vinnytsia'),
