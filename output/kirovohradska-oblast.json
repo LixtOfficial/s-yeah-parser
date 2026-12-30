@@ -1,6 +1,6 @@
 {
   "regionId": "kirovohradska-oblast",
-  "lastUpdated": "2026-12-30T07:26:18.000Z",
+  "lastUpdated": "2026-12-29T22:00:00.000Z",
   "fact": {
     "data": {
       "1798581600": {
@@ -318,7 +318,7 @@
         }
       }
     },
-    "update": "30.12.2026 09:26",
+    "update": "30.12.2026 00:00",
     "today": 1798581600
   }
 }
