@@ -5,17 +5,15 @@ export const OUTAGE_DATA_UA_BASE =
 export const OE_OUTAGE_DATA_BASE = 'https://raw.githubusercontent.com/yaroslav2901/OE_OUTAGE_DATA/main/data';
 export const VOE_VINNYTSIA_BASE = 'https://raw.githubusercontent.com/vn-progr/gpv-voe-vinnytsia/main/data';
 export const MRKAKTUZ_BASE = 'https://raw.githubusercontent.com/mrkaktuz/outages-data/data';
-export const ENERGY_KS_BASE = 'https://energy.ks.ua/grafik';
 export const KOLYBUDE_BASE = 'https://kolybude.com';
 
 export const ALLOWED_ORIGINS = Object.freeze([
   new URL(OUTAGE_DATA_UA_BASE).origin,
-  new URL(ENERGY_KS_BASE).origin,
   new URL(KOLYBUDE_BASE).origin,
 ]);
 
 /**
- * @typedef {'fact-json' | 'mrkaktuz' | 'energy-ks' | 'kolybude'} SourceType
+ * @typedef {'fact-json' | 'mrkaktuz' | 'kolybude'} SourceType
  *
  * @typedef {object} RegionSource
  * @property {SourceType} type
@@ -70,14 +68,6 @@ const mrkaktuz = (file) =>
   });
 
 /** @returns {RegionSource} */
-const energyKs = (slug) =>
-  Object.freeze({
-    type: 'energy-ks',
-    label: 'energy.ks.ua',
-    url: `${ENERGY_KS_BASE}/${slug}/`,
-  });
-
-/** @returns {RegionSource} */
 const kolybude = (slug) =>
   Object.freeze({
     type: 'kolybude',
@@ -95,109 +85,67 @@ const region = (key, name, sources, queues = subqueues(6)) => ({
 });
 
 const list = [
-  region(
-    'kyiv',
-    'Київ',
-    [outageDataUa('kyiv'), mrkaktuz('dtek-kem'), energyKs('kyiv'), kolybude('kyiv')],
-    singleSubqueues(60),
-  ),
-  region('kirovohradska-oblast', 'Кіровоградська область', [
-    energyKs('kirovohrad_obl'),
-    kolybude('kropyvnytskyi'),
-  ]),
-  region('kharkivska-oblast', 'Харківська область', [
-    oeOutageData('Kharkivoblenerho'),
-    energyKs('kharkiv_obl'),
-    kolybude('kharkiv'),
-  ]),
-  region('cherkaska-oblast', 'Черкаська область', [
-    oeOutageData('Cherkasyoblenergo'),
-    energyKs('cherkasy_obl'),
-    kolybude('cherkasy'),
-  ]),
-  region('volynska-oblast', 'Волинська область', [energyKs('volyn_obl'), kolybude('lutsk')]),
-  region('sumska-oblast', 'Сумська область', [energyKs('sumy_obl'), kolybude('sumy')]),
-  region('mykolaivska-oblast', 'Миколаївська область', [
-    mrkaktuz('mykolaiv'),
-    energyKs('mykolaiv_obl'),
-    kolybude('mykolaiv'),
-  ]),
+  region('kyiv', 'Київ', [outageDataUa('kyiv'), kolybude('kyiv'), mrkaktuz('dtek-kem')], singleSubqueues(60)),
+  region('kirovohradska-oblast', 'Кіровоградська область', [kolybude('kropyvnytskyi')]),
+  region('kharkivska-oblast', 'Харківська область', [oeOutageData('Kharkivoblenerho'), kolybude('kharkiv')]),
+  region('cherkaska-oblast', 'Черкаська область', [oeOutageData('Cherkasyoblenergo'), kolybude('cherkasy')]),
+  region('volynska-oblast', 'Волинська область', [kolybude('lutsk')]),
+  region('sumska-oblast', 'Сумська область', [kolybude('sumy')]),
+  region('mykolaivska-oblast', 'Миколаївська область', [kolybude('mykolaiv'), mrkaktuz('mykolaiv')]),
   // Kherson Oblast currently has no public GPV schedule source; skipped without failing workflow.
   region('khersonska-oblast', 'Херсонська область', []),
-  region('chernivetska-oblast', 'Чернівецька область', [energyKs('chernivtsi_obl'), kolybude('chernivtsi')]),
+  region('chernivetska-oblast', 'Чернівецька область', [kolybude('chernivtsi')]),
   region('kyivska-oblast', 'Київська область', [
     outageDataUa('kyiv-region'),
-    mrkaktuz('dtek-krem'),
-    energyKs('kyiv_obl'),
     kolybude('kyiv-oblast'),
+    mrkaktuz('dtek-krem'),
   ]),
-  region('vinnytska-oblast', 'Вінницька область', [
-    voeVinnytsia(),
-    energyKs('vinnytsia_obl'),
-    kolybude('vinnytsia'),
-  ]),
+  region('vinnytska-oblast', 'Вінницька область', [voeVinnytsia(), kolybude('vinnytsia')]),
   region(
     'dnipropetrovska-oblast',
     'Дніпропетровська область',
-    [outageDataUa('dnipro'), mrkaktuz('dtek-dnem'), energyKs('dnipro'), kolybude('dnipro')],
+    [outageDataUa('dnipro'), kolybude('dnipro'), mrkaktuz('dtek-dnem')],
     singleSubqueues(18),
   ),
   region('zhytomyrska-oblast', 'Житомирська область', [
     oeOutageData('Zhytomyroblenergo'),
-    mrkaktuz('ztoe'),
-    energyKs('zhytomyr_obl'),
     kolybude('zhytomyr'),
+    mrkaktuz('ztoe'),
   ]),
   region('zakarpatska-oblast', 'Закарпатська область', [
     oeOutageData('Zakarpattiaoblenerho'),
-    energyKs('zakarpattia_obl'),
     kolybude('uzhhorod'),
   ]),
   region('zaporizka-oblast', 'Запорізька область', [
     oeOutageData('Zaporizhzhiaoblenergo'),
-    energyKs('zaporizhzhia_obl'),
     kolybude('zaporizhzhia'),
   ]),
   region('ivano-frankivska-oblast', 'Івано-Франківська область', [
     oeOutageData('Prykarpattiaoblenerho'),
-    energyKs('ivano_frankivsk_obl'),
     kolybude('ivano-frankivsk'),
   ]),
-  region('lvivska-oblast', 'Львівська область', [
-    oeOutageData('Lvivoblenerho'),
-    energyKs('lviv_obl'),
-    kolybude('lviv'),
-  ]),
+  region('lvivska-oblast', 'Львівська область', [oeOutageData('Lvivoblenerho'), kolybude('lviv')]),
   region('odeska-oblast', 'Одеська область', [
     outageDataUa('odesa'),
-    mrkaktuz('dtek-oem'),
-    energyKs('odesa'),
     kolybude('odesa'),
+    mrkaktuz('dtek-oem'),
   ]),
   region('poltavska-oblast', 'Полтавська область', [
     outageDataUa('poltava'),
     oeOutageData('Poltavaoblenergo'),
-    energyKs('poltava_obl'),
     kolybude('poltava'),
   ]),
-  region('rivnenska-oblast', 'Рівненська область', [
-    oeOutageData('Rivneoblenergo'),
-    energyKs('rivne_obl'),
-    kolybude('rivne'),
-  ]),
+  region('rivnenska-oblast', 'Рівненська область', [oeOutageData('Rivneoblenergo'), kolybude('rivne')]),
   region('ternopilska-oblast', 'Тернопільська область', [
     oeOutageData('Ternopiloblenerho'),
-    energyKs('ternopil_obl'),
     kolybude('ternopil'),
   ]),
   region('khmelnytska-oblast', 'Хмельницька область', [
     oeOutageData('Khmelnytskoblenerho'),
-    energyKs('khmelnytskyi_obl'),
     kolybude('khmelnytskyi'),
   ]),
   region('chernihivska-oblast', 'Чернігівська область', [
     oeOutageData('Chernihivoblenergo'),
-    energyKs('chernigiv_obl'),
     kolybude('chernihiv'),
   ]),
 ];
@@ -214,9 +162,9 @@ export const HTTP = Object.freeze({
   circuitBreakerThreshold: 2,
   maxBytes: 5 * 1024 * 1024,
   /** Polite gap between requests to HTML sites (ms) */
-  htmlRequestGapMs: 1_200,
+  htmlRequestGapMs: 800,
   /** Short gap between GitHub raw CDN requests (ms) */
-  requestGapMs: 150,
+  requestGapMs: 50,
   userAgent:
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
 });

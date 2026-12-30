@@ -22,8 +22,7 @@ function createOriginThrottle() {
   /** @param {import('./config.js').RegionSource} source */
   return async (source) => {
     const origin = new URL(source.url).origin;
-    const gapMs =
-      source.type === 'energy-ks' || source.type === 'kolybude' ? HTTP.htmlRequestGapMs : HTTP.requestGapMs;
+    const gapMs = source.type === 'kolybude' ? HTTP.htmlRequestGapMs : HTTP.requestGapMs;
     const prev = lastByOrigin.get(origin);
     if (prev !== undefined) {
       const wait = gapMs - (Date.now() - prev);

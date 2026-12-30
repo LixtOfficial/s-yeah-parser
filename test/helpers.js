@@ -1,26 +1,5 @@
 /** Minimal HTML & JSON fixtures mirroring real upstream sources. */
 
-export const energyKsPage = ({
-  todayDate = '18.12.2026',
-  tomorrowDate = '19.12.2026',
-  dateModified = '2026-12-18T16:40:00+02:00',
-  todayBody = '',
-  tomorrowBody = '<p>Графік на завтра ще не опубліковано — зазвичай енергокомпанії публікують його ввечері напередодні.</p>',
-} = {}) => `<!DOCTYPE html>
-<html lang="uk"><head>
-<script type="application/ld+json">${JSON.stringify({
-  '@context': 'https://schema.org',
-  '@graph': [{ '@type': 'WebPage', dateModified }],
-})}</script>
-</head><body>
-  <section>
-    <h2 id="sogodni">Графік на сьогодні, ${todayDate} (пт)</h2>
-    ${todayBody}
-    <h2 id="zavtra">Графік на завтра, ${tomorrowDate} (сб)</h2>
-    ${tomorrowBody}
-  </section>
-</body></html>`;
-
 export const kolybudePage = ({
   heading = 'Графік по чергах на сьогодні, 18 грудня 2026 — Тестова область',
   dateModified = null,

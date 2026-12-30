@@ -1,7 +1,7 @@
 import { HTTP } from './config.js';
 import { DataValidationError, HttpError, NetworkError } from './errors.js';
 import { fetchHtml, fetchJson } from './http.js';
-import { parseEnergyKsPage, parseFactJson, parseKolybudePage, parseMrkaktuzJson } from './parser.js';
+import { parseFactJson, parseKolybudePage, parseMrkaktuzJson } from './parser.js';
 import { toHourlySlots } from './slots.js';
 import { addDays, formatSiteDateTime, kyivMidnightTimestamp, sameDate, toKyivDate } from './time.js';
 
@@ -49,13 +49,14 @@ export function createOriginCircuitBreaker(threshold = HTTP.circuitBreakerThresh
     /** @param {string} url @param {Error} err */
     recordFailure(url, err) {
       const origin = originOf(url);
-      const isLongRateLimit = err instanceof HttpError && err.status === 429 && !err.retryable;
+      const isImmediateBlock =
+        err instanceof HttpError && (err.status === 403 || (err.status === 429 && !err.retryable));
       const isHostOutage =
         err instanceof NetworkError ||
         (err instanceof HttpError && (err.status >= 500 || err.status === 429));
 
-      if (isLongRateLimit) {
-        openReason.set(origin, `rate-limited (${err.message})`);
+      if (isImmediateBlock) {
+        openReason.set(origin, `blocked/rate-limited (${err.message})`);
         return;
       }
       if (!isHostOutage) return;
@@ -182,10 +183,7 @@ async function fetchFromSource(region, source, { startDate, now, fetchPage, fetc
   }
 
   const html = await fetchPage(source.url, { logger });
-  const parsed =
-    source.type === 'energy-ks'
-      ? parseEnergyKsPage(html, startDate)
-      : parseKolybudePage(html, startDate, now());
+  const parsed = parseKolybudePage(html, startDate, now());
 
   if (parsed.status === 'not-published') return { status: 'not-published', source: source.label };
 

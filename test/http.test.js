@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { HttpError, ResponseError } from '../src/errors.js';
 import { fetchHtml, fetchJson } from '../src/http.js';
 
-const URL_HTML = 'https://energy.ks.ua/grafik/kyiv/';
+const URL_HTML = 'https://kolybude.com/kyiv';
 const URL_JSON = 'https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv.json';
 const noSleep = () => Promise.resolve();
 
