@@ -32,7 +32,7 @@ const TIME_RANGE_RE = /(\d{1,2}:\d{2})\s*[–—-]\s*(\d{1,2}:\d{2})/g;
 const NO_OUTAGES_RE =
   /відключень(?:\s+за\s+графіком)?\s+немає|відключень\s+не\s+передбачено|без\s+відключень/i;
 const NOT_PUBLISHED_RE =
-  /ще\s+не\s+опублікован|ще\s+не\s+опублікував|немає\s+даних|аварійн[а-яіїєґ]*\s+відключен|екстрен[а-яіїєґ]*\s+відключен|графік[а-яіїєґ]*\s+(?:тимчасово\s+)?не\s+діють|графік[а-яіїєґ]*\s+скасован/i;
+  /ще\s+не\s+опублік[а-яіїєґ]*|немає\s+даних|аварійн[а-яіїєґ]*\s+відключен|екстрен[а-яіїєґ]*\s+відключен|графік[а-яіїєґ]*\s+(?:тимчасово\s+)?не\s+діють|графік[а-яіїєґ]*\s+скасован/i;
 const KOLYBUDE_UPDATED_RE = /Оновлено\s+([^<|—\n]{3,60})/i;
 const KOLYBUDE_QUEUE_RE = /^Черга\s+(\d+(?:\.\d+)?)$/i;
 
@@ -166,6 +166,7 @@ function parseKolybudeSection($, $h2, sectionName) {
   /** @type {Record<string, Interval[]>} */
   const queues = {};
   const paragraphs = [];
+  let notPublishedItems = 0;
   let subHeadingsSeen = 0;
   let listParsed = false;
 
@@ -194,6 +195,10 @@ function parseKolybudeSection($, $h2, sectionName) {
 
         const fullText = $li.text().trim();
         const desc = fullText.startsWith(label) ? fullText.slice(label.length) : fullText;
+        if (NOT_PUBLISHED_RE.test(desc)) {
+          notPublishedItems += 1;
+          return;
+        }
         queues[id] = parseOffDescription(desc, `kolybude.com ${sectionName} (${label})`);
       });
       listParsed = true;
@@ -203,7 +208,7 @@ function parseKolybudeSection($, $h2, sectionName) {
     curr = curr.next();
   }
 
-  return { queues, count: Object.keys(queues).length, paragraphs };
+  return { queues, count: Object.keys(queues).length, notPublishedItems, paragraphs };
 }
 
 /**
@@ -257,7 +262,7 @@ export function parseKolybudePage(html, todayDate, now) {
 
   const todaySection = parseKolybudeSection($, $(todayH2), 'today');
   if (todaySection.count === 0) {
-    if (todaySection.paragraphs.some((p) => NOT_PUBLISHED_RE.test(p))) {
+    if (todaySection.notPublishedItems > 0 || todaySection.paragraphs.some((p) => NOT_PUBLISHED_RE.test(p))) {
       return { status: 'not-published', updatedAt, todayQueues: {}, tomorrowQueues: null };
     }
     throw new LayoutChangedError('kolybude.com: no schedule items found for today');
@@ -437,7 +442,10 @@ function parseSvitlobotSlots(slots, context) {
  * @param {Record<string, unknown>} queueDocs  Map of queue id (e.g. "1.1") -> parsed JSON
  * @param {Region} region
  * @param {DateParts} todayDate
- * @returns {{ updatedAt: string, days: Record<string, DayData>, tomorrow: boolean }}
+ * @returns {
+ *   | { status: 'published', updatedAt: string, days: Record<string, DayData>, tomorrow: boolean }
+ *   | { status: 'not-published', updatedAt: null, days: Record<string, DayData>, tomorrow: false }
+ * }
  */
 export function parseSvitlobotQueues(queueDocs, region, todayDate) {
   const todayKey = isoDateKey(todayDate);
@@ -469,8 +477,14 @@ export function parseSvitlobotQueues(queueDocs, region, todayDate) {
     }
 
     const todayEntry = doc.days.find((d) => d && d.date === todayKey);
-    if (!todayEntry || !Array.isArray(todayEntry.slots)) {
-      throw new DataValidationError(`${region.key}: Svitlobot queue ${id} has no slots for ${todayKey}`);
+    if (!todayEntry) {
+      throw new DataValidationError(`${region.key}: Svitlobot queue ${id} missing entry for ${todayKey}`);
+    }
+    if (todayEntry.slots === null) {
+      return { status: 'not-published', updatedAt: null, days: {}, tomorrow: false };
+    }
+    if (!Array.isArray(todayEntry.slots)) {
+      throw new DataValidationError(`${region.key}: Svitlobot queue ${id} has invalid slots for ${todayKey}`);
     }
     todayData[`GPV${id}`] = parseSvitlobotSlots(todayEntry.slots, `${region.key} Svitlobot ${id} today`);
 
@@ -500,6 +514,7 @@ export function parseSvitlobotQueues(queueDocs, region, todayDate) {
   if (allHaveTomorrow) days[tomorrowTs] = tomorrowData;
 
   return {
+    status: 'published',
     updatedAt: new Date(latestUpdatedMs).toISOString(),
     days,
     tomorrow: allHaveTomorrow,

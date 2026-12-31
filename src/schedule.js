@@ -210,6 +210,7 @@ async function fetchFromSource(region, source, { startDate, now, fetchPage, fetc
       queueDocs[id] = await fetchJsonDoc(`${source.url}/${file}`, { logger });
     });
     const parsed = parseSvitlobotQueues(queueDocs, region, startDate);
+    if (parsed.status === 'not-published') return { status: 'not-published', source: source.label };
     return {
       status: 'ok',
       source: source.label,

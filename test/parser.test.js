@@ -97,11 +97,21 @@ describe('parseKolybudePage', () => {
     assert.equal(parseKolybudePage(rolledWithoutTomorrow, TODAY, NOW).status, 'not-published');
   });
 
-  it('detects emergency outage (GAV) notices as not-published', () => {
+  it('detects emergency outage (GAV) and per-queue "графік ще не опублікували" notices as not-published', () => {
     const gav = kolybudePage({
       todayItems: '<p>Діють аварійні відключення (ГАВ), погодинні графіки тимчасово не діють.</p>',
     });
     assert.equal(parseKolybudePage(gav, TODAY, NOW).status, 'not-published');
+
+    const perQueue = kolybudePage({
+      todayItems: `
+        <ul>
+          <li><a href="/t/cherha-1-1">Черга 1.1</a>: графік ще не опублікували</li>
+          <li><a href="/t/cherha-1-2">Черга 1.2</a>: графік ще не опублікували</li>
+        </ul>
+      `,
+    });
+    assert.equal(parseKolybudePage(perQueue, TODAY, NOW).status, 'not-published');
   });
 
   it('rejects 2-day-stale heading date and throws on missing heading', () => {
@@ -198,6 +208,7 @@ describe('parseSvitlobotQueues', () => {
     };
 
     const parsed = parseSvitlobotQueues(docs, TEST_REGION, TODAY);
+    assert.equal(parsed.status, 'published');
     assert.equal(parsed.tomorrow, true);
     assert.equal(parsed.updatedAt, '2026-12-18T14:20:00.000Z');
     assert.deepEqual(Object.keys(parsed.days).map(Number), [TODAY_TS, TOMORROW_TS]);
@@ -207,12 +218,12 @@ describe('parseSvitlobotQueues', () => {
     assert.equal(parsed.days[TODAY_TS]['GPV1.1']['4'], 'yes');
   });
 
-  it('rejects null today slots or invalid slot numbers', () => {
-    const missingToday = {
+  it('returns not-published when today slots are null and rejects invalid slot numbers', () => {
+    const notPublished = {
       1.1: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: null }] },
       1.2: { updated_at: '2026-12-18T16:00:00+02:00', days: [{ date: '2026-12-18', slots: zeroSlots() }] },
     };
-    assert.throws(() => parseSvitlobotQueues(missingToday, TEST_REGION, TODAY), DataValidationError);
+    assert.equal(parseSvitlobotQueues(notPublished, TEST_REGION, TODAY).status, 'not-published');
 
     const badVal = zeroSlots();
     badVal[5] = 9;
